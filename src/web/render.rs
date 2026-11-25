@@ -2,18 +2,17 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::cart::{CartItem, CartSummary};
-use crate::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin};
+use crate::geo::{DEFAULT_RADIUS_KM, LocationPin};
 use crate::model::{
-    CatalogCapability, ManualPrice, ProductCategory, ProductOffer, ProviderReport, Store,
-    StoreComparisonRow, format_kopecks, format_price_label, sanitize_https_url,
+    CatalogCapability, ProductCategory, ProductOffer, ProviderReport, Store, StoreComparisonRow,
+    format_kopecks, format_price_label, format_store_display_name, sanitize_https_url,
 };
 use crate::providers::compare_offers_by_store;
 use crate::share::{DecodedSharedCart, encode_cart};
 use crate::state::AppState;
 use crate::web::map::{MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport};
 
-const DEFAULT_SPB_LAT: f64 = 59.847_993_4;
-const DEFAULT_SPB_LON: f64 = 30.261_357_2;
+pub const OFFERS_PAGE_SIZE: usize = 50;
 
 #[derive(Debug, Clone)]
 pub struct ViewContext {
@@ -26,9 +25,9 @@ pub struct ViewContext {
     pub offer_store_filter: String,
     pub offer_category_filter: String,
     pub cart_store_filter: String,
+    pub page: usize,
     pub selected_sort: String,
     pub brand_filter: String,
-    pub catalog_only: bool,
     pub inspected_hash: Option<String>,
     pub inspected_cart: Option<DecodedSharedCart>,
     pub origin_url: String,
@@ -68,13 +67,12 @@ pub fn render_page(state: &AppState, ctx: &ViewContext) -> String {
     render_map_hero(&mut html, state, ctx.camera, &summary);
 
     html.push_str("<div id=\"workspace\" class=\"workspace\">");
-    render_location_bar(&mut html, state);
+    render_location_bar(&mut html, state, ctx);
     render_banners(&mut html, ctx);
 
     html.push_str("<main class=\"layout\">");
     html.push_str("<section class=\"col-main\">");
     render_products_card(&mut html, state, ctx);
-    render_stores_card(&mut html, state, ctx);
     html.push_str("</section>");
 
     html.push_str("<aside class=\"col-side\">");
@@ -123,10 +121,11 @@ fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera, summa
         pin_tag,
         state.stores.len()
     );
+    let catalog_stores_count = state.stores.iter().filter(|s| s.has_catalog()).count();
     let mapped_count = state
         .stores
         .iter()
-        .filter(|store| store.coords.is_some())
+        .filter(|store| store.has_catalog() && store.coords.is_some())
         .count();
     let radius_badge = state.location.as_ref().map_or_else(
         || "Без метки".to_owned(),
@@ -139,7 +138,7 @@ fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera, summa
         <div id=\"map-hud\" class=\"map-overlay map-tl\">\
         <strong class=\"brand\">ZeMeal</strong>\
         <span class=\"tag tag-blue\">{}</span>\
-        <span class=\"tag hud-stores\">Магазины: {mapped_count}/{}</span>\
+        <span class=\"tag hud-stores\">Магазины: {mapped_count}/{catalog_stores_count}</span>\
         <a class=\"tag tag-green hud-cart\" href=\"#cart\">Корзина: {} · {}</a>\
         </div>\
         <div class=\"map-overlay map-tr\">\
@@ -155,7 +154,6 @@ fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera, summa
         </div>\
         <div class=\"map-stage\" style=\"width:{MAP_WIDTH}px;height:{MAP_HEIGHT}px;\">",
         escape_html(&radius_badge),
-        state.stores.len(),
         summary.item_count,
         escape_html(&format_kopecks(summary.total_kopecks)),
         camera.zoom
@@ -181,9 +179,7 @@ fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera, summa
         </div>\
         <div class=\"map-overlay map-bl\">\
         <span><i class=\"dot dot-red\"></i>Метка</span>\
-        <span><i class=\"dot dot-green\"></i>Каталог</span>\
-        <span><i class=\"dot dot-amber\"></i>Свои цены</span>\
-        <span><i class=\"dot dot-slate\"></i>OSM</span>\
+        <span><i class=\"dot dot-green\"></i>Магазины</span>\
         </div>\
         <span class=\"map-attr\">© OpenStreetMap</span>\
         </section>",
@@ -191,7 +187,7 @@ fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera, summa
     );
 }
 
-fn render_location_bar(html: &mut String, state: &AppState) {
+fn render_location_bar(html: &mut String, state: &AppState, ctx: &ViewContext) {
     let default_addr = state.location.as_ref().map_or(
         "Санкт-Петербург, улица Подводника Кузьмина, 12",
         |pin| pin.query.as_str(),
@@ -229,7 +225,7 @@ fn render_location_bar(html: &mut String, state: &AppState) {
         );
     }
 
-    render_coords_form(html, state);
+    render_stores_drawer(html, state, ctx);
     html.push_str("</div>");
 }
 
@@ -250,30 +246,80 @@ fn render_radius_presets(html: &mut String, pin: &LocationPin) {
     }
 }
 
-fn render_coords_form(html: &mut String, state: &AppState) {
-    let coords = state.location.as_ref().map_or(
-        Coordinates {
-            lat: DEFAULT_SPB_LAT,
-            lon: DEFAULT_SPB_LON,
-        },
-        |pin| pin.coords,
-    );
-    let radius_km = state
-        .location
-        .as_ref()
-        .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km);
-
+fn render_stores_drawer(html: &mut String, state: &AppState, ctx: &ViewContext) {
+    let catalog_stores: Vec<&Store> = state
+        .stores
+        .iter()
+        .filter(|store| store.has_catalog())
+        .collect();
+    let open_attr = if ctx.brand_filter.trim().is_empty() {
+        ""
+    } else {
+        " open"
+    };
     let _res = write!(
         html,
-        "<details class=\"drawer\"><summary>Координаты</summary>\
-        <form data-partial=\"all\" class=\"row mt-8 coords-form\" method=\"post\" action=\"/location/coords\">\
-        <input class=\"w-coord\" type=\"text\" name=\"lat\" value=\"{:.6}\" aria-label=\"Широта\" required>\
-        <input class=\"w-coord\" type=\"text\" name=\"lon\" value=\"{:.6}\" aria-label=\"Долгота\" required>\
-        <input class=\"w-radius\" type=\"number\" name=\"radius_km\" value=\"{radius_km:.1}\" min=\"0.1\" max=\"50\" step=\"0.1\" aria-label=\"Радиус км\" required>\
-        <button class=\"btn btn-primary\" type=\"submit\">Поставить точку</button>\
-        </form></details>",
-        coords.lat, coords.lon
+        "<details id=\"stores\" class=\"drawer\"{open_attr}><summary>Магазины ({})</summary>\
+        <div class=\"stores-drawer-body\">",
+        catalog_stores.len()
     );
+    html.push_str("<div class=\"group mb-12\"><form data-partial=\"all\" method=\"post\" action=\"/stores/refresh\">");
+    render_hidden_return_filters(html, ctx);
+    html.push_str("<button class=\"btn btn-primary\" type=\"submit\">Обновить</button></form>");
+    if !catalog_stores.is_empty() {
+        html.push_str("<form data-partial=\"all\" method=\"post\" action=\"/stores/clear\">");
+        render_hidden_return_filters(html, ctx);
+        html.push_str("<button class=\"btn btn-ghost\" type=\"submit\">Очистить</button></form>");
+    }
+    html.push_str("</div>");
+
+    let reset_href = build_filter_url(
+        &ctx.offer_store_filter,
+        &ctx.offer_category_filter,
+        &ctx.cart_store_filter,
+        ctx.page,
+        "stores",
+    );
+    let _res = write!(
+        html,
+        "<form data-partial=\"workspace\" class=\"row mb-12 stores-filter-form\" method=\"get\" action=\"/\">\
+        <input type=\"hidden\" name=\"offer_store\" value=\"{}\">\
+        <input type=\"hidden\" name=\"offer_category\" value=\"{}\">\
+        <input type=\"hidden\" name=\"cart_store\" value=\"{}\">\
+        <input type=\"hidden\" name=\"page\" value=\"{}\">\
+        <input class=\"grow\" type=\"text\" name=\"brand\" value=\"{}\" placeholder=\"Фильтр магазинов\" aria-label=\"Фильтр магазинов\">\
+        <button class=\"btn btn-ghost\" type=\"submit\">Применить</button>\
+        <a data-partial=\"workspace\" class=\"btn btn-ghost\" href=\"{}\">Сброс</a>\
+        </form>",
+        escape_html(&ctx.offer_store_filter),
+        escape_html(&ctx.offer_category_filter),
+        escape_html(&ctx.cart_store_filter),
+        ctx.page.max(1),
+        escape_html(&ctx.brand_filter),
+        escape_html(&reset_href)
+    );
+
+    let brand_needle = ctx.brand_filter.trim().to_lowercase();
+    let filtered: Vec<&Store> = catalog_stores
+        .into_iter()
+        .filter(|store| {
+            let display_name = format_store_display_name(&store.name).to_lowercase();
+            brand_needle.is_empty()
+                || display_name.contains(&brand_needle)
+                || store
+                    .brand
+                    .as_deref()
+                    .is_some_and(|b| b.to_lowercase().contains(&brand_needle))
+                || store.address.to_lowercase().contains(&brand_needle)
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        html.push_str("<div class=\"muted\">Нет магазинов с доступными товарами</div>");
+    } else {
+        render_stores_table(html, &filtered);
+    }
+    html.push_str("</div></details>");
 }
 
 fn render_banners(html: &mut String, ctx: &ViewContext) {
@@ -381,24 +427,18 @@ fn render_category_options(html: &mut String, selected_slug: &str) {
 }
 
 fn render_store_filter_options(html: &mut String, stores: &[Store], selected_store: &str) {
-    let mut catalog_stores: Vec<&Store> = stores
-        .iter()
-        .filter(|store| store.capability != CatalogCapability::DiscoveryOnly)
-        .collect();
-    if catalog_stores.is_empty() {
-        catalog_stores = stores.iter().take(40).collect();
-    }
-    for store in catalog_stores {
+    for store in stores.iter().filter(|store| store.has_catalog()) {
         let sel = if store.id == selected_store {
             " selected"
         } else {
             ""
         };
+        let display_name = format_store_display_name(&store.name);
         let _res = write!(
             html,
             "<option value=\"{}\"{sel}>{} ({:.2} км)</option>",
             escape_html(&store.id),
-            escape_html(&store.name),
+            escape_html(&display_name),
             store.distance_km
         );
     }
@@ -408,6 +448,7 @@ fn build_filter_url(
     offer_store: &str,
     offer_category: &str,
     cart_store: &str,
+    page: usize,
     anchor: &str,
 ) -> String {
     let mut serializer = form_urlencoded::Serializer::new(String::new());
@@ -419,6 +460,10 @@ fn build_filter_url(
     }
     if !cart_store.is_empty() {
         let _ = serializer.append_pair("cart_store", cart_store);
+    }
+    if page > 1 {
+        let page_str = page.to_string();
+        let _ = serializer.append_pair("page", &page_str);
     }
     let encoded = serializer.finish();
     let mut url = if encoded.is_empty() {
@@ -438,10 +483,12 @@ fn render_hidden_return_filters(html: &mut String, ctx: &ViewContext) {
         html,
         "<input type=\"hidden\" name=\"return_offer_store\" value=\"{}\">\
         <input type=\"hidden\" name=\"return_offer_category\" value=\"{}\">\
-        <input type=\"hidden\" name=\"return_cart_store\" value=\"{}\">",
+        <input type=\"hidden\" name=\"return_cart_store\" value=\"{}\">\
+        <input type=\"hidden\" name=\"return_page\" value=\"{}\">",
         escape_html(&ctx.offer_store_filter),
         escape_html(&ctx.offer_category_filter),
-        escape_html(&ctx.cart_store_filter)
+        escape_html(&ctx.cart_store_filter),
+        ctx.page.max(1)
     );
 }
 
@@ -463,6 +510,7 @@ fn render_offer_store_chips(
         "",
         &ctx.offer_category_filter,
         &ctx.cart_store_filter,
+        1,
         "products",
     );
     let _res = write!(
@@ -480,13 +528,15 @@ fn render_offer_store_chips(
             &row.store_id,
             &ctx.offer_category_filter,
             &ctx.cart_store_filter,
+            1,
             "products",
         );
+        let display_name = format_store_display_name(&row.store_name);
         let _res = write!(
             html,
             "<a data-partial=\"workspace\" class=\"{cls}\" href=\"{}\">{} ({})</a>",
             escape_html(&href),
-            escape_html(&row.store_name),
+            escape_html(&display_name),
             row.matching_offers
         );
     }
@@ -516,6 +566,7 @@ fn render_offer_category_chips(html: &mut String, offers: &[ProductOffer], ctx: 
         &ctx.offer_store_filter,
         "",
         &ctx.cart_store_filter,
+        1,
         "products",
     );
     let _res = write!(
@@ -534,6 +585,7 @@ fn render_offer_category_chips(html: &mut String, offers: &[ProductOffer], ctx: 
             &ctx.offer_store_filter,
             cat.slug(),
             &ctx.cart_store_filter,
+            1,
             "products",
         );
         let _res = write!(
@@ -562,6 +614,7 @@ fn render_comparison_block(html: &mut String, rows: &[StoreComparisonRow]) {
         } else {
             ""
         };
+        let display_name = format_store_display_name(&row.store_name);
         let _res = write!(
             html,
             "<div class=\"{best_cls}\">\
@@ -570,7 +623,7 @@ fn render_comparison_block(html: &mut String, rows: &[StoreComparisonRow]) {
             <div>{}</div>\
             <div class=\"muted\">{:.2} км</div>\
             </div>",
-            escape_html(&row.store_name),
+            escape_html(&display_name),
             escape_html(&format_price_label(
                 row.cheapest_price_kopecks,
                 row.cheapest_is_weight
@@ -584,17 +637,16 @@ fn render_comparison_block(html: &mut String, rows: &[StoreComparisonRow]) {
 
 fn render_offers_table(html: &mut String, offers: &[ProductOffer], ctx: &ViewContext) {
     let active_cat = ProductCategory::parse_slug(&ctx.offer_category_filter);
-    let visible: Vec<&ProductOffer> = offers
+    let filtered: Vec<&ProductOffer> = offers
         .iter()
         .filter(|offer| {
             (ctx.offer_store_filter.is_empty() || offer.store_id == ctx.offer_store_filter)
                 && active_cat.is_none_or(|cat| offer.effective_category() == cat)
         })
-        .take(40)
         .collect();
 
-    if visible.is_empty() {
-        let reset_href = build_filter_url("", "", &ctx.cart_store_filter, "products");
+    if filtered.is_empty() {
+        let reset_href = build_filter_url("", "", &ctx.cart_store_filter, 1, "products");
         let _res = write!(
             html,
             "<div class=\"row\"><span class=\"muted\">Нет товаров по выбранным фильтрам</span>\
@@ -604,145 +656,169 @@ fn render_offers_table(html: &mut String, offers: &[ProductOffer], ctx: &ViewCon
         return;
     }
 
+    let total_items = filtered.len();
+    let total_pages = total_items.div_ceil(OFFERS_PAGE_SIZE).max(1);
+    let current_page = ctx.page.clamp(1, total_pages);
+    let start_idx = current_page
+        .saturating_sub(1)
+        .saturating_mul(OFFERS_PAGE_SIZE);
+    let page_items = filtered
+        .get(start_idx..)
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .take(OFFERS_PAGE_SIZE);
+
     html.push_str("<div class=\"table-wrap\"><table class=\"data-table offers-table\"><thead><tr>");
     html.push_str(
-        "<th class=\"col-thumb\"></th><th>Цена</th><th>Товар</th><th>Магазин</th><th>Км</th><th>Корзина</th>",
+        "<th class=\"col-thumb\"></th><th>Цена</th><th>Товар</th><th>Магазин</th><th>Корзина</th>",
     );
     html.push_str("</tr></thead><tbody>");
 
-    for offer in visible {
-        let cat = offer.effective_category();
-        let thumb_html = offer
-            .image_url
-            .as_deref()
-            .and_then(sanitize_https_url)
-            .map_or_else(
-                || {
-                    "<div class=\"prod-thumb prod-thumb-empty\" aria-hidden=\"true\"></div>"
-                        .to_owned()
-                },
-                |img_url| {
-                    format!(
-                        "<img class=\"prod-thumb\" src=\"{}\" alt=\"\" width=\"56\" height=\"56\" loading=\"lazy\" referrerpolicy=\"no-referrer\">",
-                        escape_html(&img_url)
-                    )
-                },
-            );
-        let regular_html = offer
-            .regular_price_kopecks
-            .filter(|regular| *regular > offer.price_kopecks)
-            .map_or_else(String::new, |regular| {
-                format!(
-                    "<div class=\"strike\">{}</div>",
-                    escape_html(&format_price_label(regular, offer.is_weight))
-                )
-            });
-        let disc_html = offer
-            .discount_percent
-            .filter(|pct| *pct > 0)
-            .map_or_else(String::new, |pct| {
-                format!(" <span class=\"tag tag-amber\">-{pct}%</span>")
-            });
-        let qty_label = if offer.is_weight {
-            "Кг"
-        } else {
-            "Количество"
-        };
-
-        let _res = write!(
-            html,
-            "<tr>\
-            <td class=\"col-thumb td-thumb\">{thumb_html}</td>\
-            <td class=\"nowrap td-price\"><strong>{}</strong>{disc_html}{regular_html}</td>\
-            <td class=\"td-name\"><div>{}</div><span class=\"tag mt-4\">{}</span></td>\
-            <td class=\"td-store\"><strong>{}</strong><span class=\"mobile-dist\"> · {:.2} км</span><div class=\"muted\">{}</div></td>\
-            <td class=\"nowrap td-dist\">{:.2}</td>\
-            <td class=\"td-action\"><form data-partial=\"workspace\" class=\"row\" method=\"post\" action=\"/cart/add\">\
-            <input type=\"hidden\" name=\"offer\" value=\"{}\">",
-            escape_html(&format_price_label(offer.price_kopecks, offer.is_weight)),
-            escape_html(&offer.name),
-            escape_html(cat.label()),
-            escape_html(&offer.store_name),
-            offer.store_distance_km,
-            escape_html(&offer.store_address),
-            offer.store_distance_km,
-            escape_html(&offer.offer_id)
-        );
-        render_hidden_return_filters(html, ctx);
-        let _res = write!(
-            html,
-            "<input class=\"w-qty\" type=\"number\" name=\"qty\" value=\"1\" min=\"1\" max=\"99\" aria-label=\"{qty_label}\">\
-            <button class=\"btn btn-primary\" type=\"submit\">+ В корзину</button>\
-            </form></td></tr>"
-        );
+    for offer in page_items {
+        render_offer_row(html, offer, ctx);
     }
 
     html.push_str("</tbody></table></div>");
+    if total_pages > 1 {
+        render_offers_pagination(html, current_page, total_pages, total_items, ctx);
+    }
 }
 
-fn render_stores_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
-    html.push_str("<div id=\"stores\" class=\"card\">");
+fn render_offer_row(html: &mut String, offer: &ProductOffer, ctx: &ViewContext) {
+    let cat = offer.effective_category();
+    let thumb_html = offer
+        .image_url
+        .as_deref()
+        .and_then(sanitize_https_url)
+        .map_or_else(
+            || {
+                "<div class=\"prod-thumb prod-thumb-empty\" aria-hidden=\"true\"></div>".to_owned()
+            },
+            |img_url| {
+                format!(
+                    "<img class=\"prod-thumb\" src=\"{}\" alt=\"\" width=\"56\" height=\"56\" loading=\"lazy\" referrerpolicy=\"no-referrer\">",
+                    escape_html(&img_url)
+                )
+            },
+        );
+    let strike_html = offer
+        .regular_price_kopecks
+        .filter(|regular| *regular > offer.price_kopecks)
+        .map_or_else(String::new, |regular| {
+            format!(
+                "<span class=\"strike\">{}</span>",
+                escape_html(&format_price_label(regular, offer.is_weight))
+            )
+        });
+    let disc_html = offer
+        .discount_percent
+        .filter(|pct| *pct > 0)
+        .map_or_else(String::new, |pct| {
+            format!("<span class=\"disc-badge\">-{pct}%</span>")
+        });
+    let price_meta_html = if strike_html.is_empty() && disc_html.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"price-old\">{strike_html}{disc_html}</div>")
+    };
+    let qty_label = if offer.is_weight {
+        "Кг"
+    } else {
+        "Количество"
+    };
+    let display_store = format_store_display_name(&offer.store_name);
+
     let _res = write!(
         html,
-        "<div class=\"card-head\"><h2>Магазины ({})</h2><div class=\"group\">\
-        <form data-partial=\"all\" method=\"post\" action=\"/stores/refresh\">",
-        state.stores.len()
+        "<tr>\
+        <td class=\"col-thumb td-thumb\">{thumb_html}</td>\
+        <td class=\"nowrap td-price\"><div class=\"price-now\"><strong>{}</strong></div>{price_meta_html}</td>\
+        <td class=\"td-name\"><div>{}</div><span class=\"tag mt-4\">{}</span></td>\
+        <td class=\"td-store\"><strong>{}</strong><div class=\"muted\">{}</div></td>\
+        <td class=\"td-action\"><form data-partial=\"workspace\" class=\"row\" method=\"post\" action=\"/cart/add\">\
+        <input type=\"hidden\" name=\"offer\" value=\"{}\">",
+        escape_html(&format_price_label(offer.price_kopecks, offer.is_weight)),
+        escape_html(&offer.name),
+        escape_html(cat.label()),
+        escape_html(&display_store),
+        escape_html(&offer.store_address),
+        escape_html(&offer.offer_id)
     );
     render_hidden_return_filters(html, ctx);
-    html.push_str("<button class=\"btn btn-primary\" type=\"submit\">Обновить</button></form>");
-    if !state.stores.is_empty() {
-        html.push_str("<form data-partial=\"all\" method=\"post\" action=\"/stores/clear\">");
-        render_hidden_return_filters(html, ctx);
-        html.push_str("<button class=\"btn btn-ghost\" type=\"submit\">Очистить</button></form>");
-    }
-    html.push_str("</div></div>");
-
-    let checked_attr = if ctx.catalog_only { " checked" } else { "" };
-    let reset_href = build_filter_url(
-        &ctx.offer_store_filter,
-        &ctx.offer_category_filter,
-        &ctx.cart_store_filter,
-        "stores",
-    );
     let _res = write!(
         html,
-        "<form data-partial=\"workspace\" class=\"row mb-12 stores-filter-form\" method=\"get\" action=\"/\">\
-        <input type=\"hidden\" name=\"offer_store\" value=\"{}\">\
-        <input type=\"hidden\" name=\"offer_category\" value=\"{}\">\
-        <input type=\"hidden\" name=\"cart_store\" value=\"{}\">\
-        <input class=\"grow\" type=\"text\" name=\"brand\" value=\"{}\" placeholder=\"Фильтр магазинов\" aria-label=\"Фильтр магазинов\">\
-        <label class=\"check-label\"><input type=\"checkbox\" name=\"catalog_only\" value=\"1\"{checked_attr}><span>С каталогом</span></label>\
-        <button class=\"btn btn-ghost\" type=\"submit\">Применить</button>\
-        <a data-partial=\"workspace\" class=\"btn btn-ghost\" href=\"{}\">Сброс</a>\
-        </form>",
-        escape_html(&ctx.offer_store_filter),
-        escape_html(&ctx.offer_category_filter),
-        escape_html(&ctx.cart_store_filter),
-        escape_html(&ctx.brand_filter),
-        escape_html(&reset_href)
+        "<input class=\"w-qty\" type=\"number\" name=\"qty\" value=\"1\" min=\"1\" max=\"99\" aria-label=\"{qty_label}\">\
+        <button class=\"btn btn-primary\" type=\"submit\">+ В корзину</button>\
+        </form></td></tr>"
     );
+}
 
-    let brand_needle = ctx.brand_filter.trim().to_lowercase();
-    let filtered: Vec<&Store> = state
-        .stores
-        .iter()
-        .filter(|store| {
-            (!ctx.catalog_only || store.capability != CatalogCapability::DiscoveryOnly)
-                && (brand_needle.is_empty()
-                    || store.name.to_lowercase().contains(&brand_needle)
-                    || store
-                        .brand
-                        .as_deref()
-                        .is_some_and(|b| b.to_lowercase().contains(&brand_needle)))
-        })
-        .collect();
-
-    if !filtered.is_empty() {
-        render_stores_table(html, &filtered);
+fn render_offers_pagination(
+    html: &mut String,
+    current_page: usize,
+    total_pages: usize,
+    total_items: usize,
+    ctx: &ViewContext,
+) {
+    let from = (current_page - 1) * OFFERS_PAGE_SIZE + 1;
+    let to = (current_page * OFFERS_PAGE_SIZE).min(total_items);
+    let _res = write!(
+        html,
+        "<nav class=\"pagination\" aria-label=\"Страницы товаров\">\
+        <span class=\"page-info\">{from}–{to} из {total_items}</span>\
+        <div class=\"group\">"
+    );
+    if current_page > 1 {
+        let prev_href = build_filter_url(
+            &ctx.offer_store_filter,
+            &ctx.offer_category_filter,
+            &ctx.cart_store_filter,
+            current_page - 1,
+            "products",
+        );
+        let _res = write!(
+            html,
+            "<a data-partial=\"workspace\" class=\"btn btn-ghost page-btn\" href=\"{}\">← Назад</a>",
+            escape_html(&prev_href)
+        );
     }
-
-    render_manual_prices_section(html, state, ctx);
-    html.push_str("</div>");
+    let window_start = current_page.saturating_sub(2).max(1);
+    let window_end = (current_page + 2).min(total_pages);
+    for p in window_start..=window_end {
+        let cls = if p == current_page {
+            "btn btn-primary page-btn"
+        } else {
+            "btn btn-ghost page-btn"
+        };
+        let href = build_filter_url(
+            &ctx.offer_store_filter,
+            &ctx.offer_category_filter,
+            &ctx.cart_store_filter,
+            p,
+            "products",
+        );
+        let _res = write!(
+            html,
+            "<a data-partial=\"workspace\" class=\"{cls}\" href=\"{}\">{p}</a>",
+            escape_html(&href)
+        );
+    }
+    if current_page < total_pages {
+        let next_href = build_filter_url(
+            &ctx.offer_store_filter,
+            &ctx.offer_category_filter,
+            &ctx.cart_store_filter,
+            current_page + 1,
+            "products",
+        );
+        let _res = write!(
+            html,
+            "<a data-partial=\"workspace\" class=\"btn btn-ghost page-btn\" href=\"{}\">Вперёд →</a>",
+            escape_html(&next_href)
+        );
+    }
+    html.push_str("</div></nav>");
 }
 
 fn render_stores_table(html: &mut String, stores: &[&Store]) {
@@ -750,19 +826,20 @@ fn render_stores_table(html: &mut String, stores: &[&Store]) {
     html.push_str("<th>Км</th><th>Магазин</th><th>Адрес</th><th>Каталог</th>");
     html.push_str("</tr></thead><tbody>");
 
-    for store in stores.iter().take(30) {
+    for store in stores.iter().take(50) {
         let (cap_cls, cap_label) = match store.capability {
             CatalogCapability::LiveApi => ("tag tag-green", "Живой"),
             CatalogCapability::LocalCatalog | CatalogCapability::OpenPrices => {
                 ("tag tag-amber", "Локальный")
             }
-            CatalogCapability::DiscoveryOnly => ("tag", "OSM"),
+            CatalogCapability::DiscoveryOnly => continue,
         };
         let coord_badge = if store.coords.is_some() {
             ""
         } else {
             " <span class=\"tag\">нет на карте</span>"
         };
+        let display_name = format_store_display_name(&store.name);
         let _res = write!(
             html,
             "<tr>\
@@ -772,63 +849,12 @@ fn render_stores_table(html: &mut String, stores: &[&Store]) {
             <td class=\"nowrap st-cap\"><span class=\"{cap_cls}\">{cap_label}</span>{coord_badge}</td>\
             </tr>",
             store.distance_km,
-            escape_html(&store.name),
+            escape_html(&display_name),
             escape_html(&store.address)
         );
     }
 
     html.push_str("</tbody></table></div>");
-}
-
-fn render_manual_prices_section(html: &mut String, state: &AppState, ctx: &ViewContext) {
-    html.push_str("<details class=\"drawer\"><summary>Свои цены</summary>");
-    if !state.stores.is_empty() {
-        html.push_str(
-            "<form data-partial=\"workspace\" class=\"stack mt-8\" method=\"post\" action=\"/price/set\">",
-        );
-        render_hidden_return_filters(html, ctx);
-        html.push_str("<select name=\"store\" aria-label=\"Магазин\" required>");
-        for store in state.stores.iter().take(60) {
-            let _res = write!(
-                html,
-                "<option value=\"{}\">{} ({:.2} км)</option>",
-                escape_html(&store.id),
-                escape_html(&store.name),
-                store.distance_km
-            );
-        }
-        html.push_str("</select><div class=\"row\">\
-            <input class=\"grow\" type=\"text\" name=\"name\" placeholder=\"Товар\" aria-label=\"Товар\" required>\
-            <input class=\"w-price\" type=\"text\" name=\"price\" placeholder=\"Цена ₽\" aria-label=\"Цена\" required>\
-            <button class=\"btn btn-primary\" type=\"submit\">Сохранить</button>\
-            </div></form>");
-    }
-
-    render_manual_prices_list(html, &state.manual_prices, ctx);
-    html.push_str("</details>");
-}
-
-fn render_manual_prices_list(html: &mut String, prices: &[ManualPrice], ctx: &ViewContext) {
-    if prices.is_empty() {
-        return;
-    }
-    html.push_str("<ul class=\"compact-list mt-8\">");
-    for entry in prices {
-        let _res = write!(
-            html,
-            "<li><span><strong>{}</strong> · {}</span>\
-            <form data-partial=\"workspace\" method=\"post\" action=\"/price/remove\">\
-            <input type=\"hidden\" name=\"id\" value=\"{}\">",
-            escape_html(&entry.product_name),
-            escape_html(&format_kopecks(entry.price_kopecks)),
-            escape_html(&entry.id)
-        );
-        render_hidden_return_filters(html, ctx);
-        html.push_str(
-            "<button class=\"btn btn-ghost\" type=\"submit\">Удалить</button></form></li>",
-        );
-    }
-    html.push_str("</ul>");
 }
 
 fn render_cart_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
@@ -875,6 +901,7 @@ fn render_cart_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
             &ctx.offer_store_filter,
             &ctx.offer_category_filter,
             "",
+            ctx.page,
             "cart",
         );
         let _res = write!(
@@ -887,7 +914,6 @@ fn render_cart_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
         render_cart_category_groups(html, &visible_items, ctx);
     }
 
-    render_cart_custom_add(html, state, ctx);
     html.push_str("</div>");
 }
 
@@ -895,10 +921,11 @@ fn render_cart_store_chips(html: &mut String, items: &[CartItem], ctx: &ViewCont
     if items.is_empty() && ctx.cart_store_filter.is_empty() {
         return;
     }
-    let mut stores: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut stores: BTreeMap<(String, &str), usize> = BTreeMap::new();
     for item in items {
+        let display_name = format_store_display_name(&item.store_name);
         *stores
-            .entry((item.store_name.as_str(), item.store_id.as_str()))
+            .entry((display_name, item.store_id.as_str()))
             .or_insert(0) += 1;
     }
     let all_cls = if ctx.cart_store_filter.is_empty() {
@@ -910,6 +937,7 @@ fn render_cart_store_chips(html: &mut String, items: &[CartItem], ctx: &ViewCont
         &ctx.offer_store_filter,
         &ctx.offer_category_filter,
         "",
+        ctx.page,
         "cart",
     );
     let _res = write!(
@@ -928,13 +956,14 @@ fn render_cart_store_chips(html: &mut String, items: &[CartItem], ctx: &ViewCont
             &ctx.offer_store_filter,
             &ctx.offer_category_filter,
             store_id,
+            ctx.page,
             "cart",
         );
         let _res = write!(
             html,
             "<a data-partial=\"workspace\" class=\"{cls}\" href=\"{}\">{} ({count})</a>",
             escape_html(&href),
-            escape_html(store_name)
+            escape_html(&store_name)
         );
     }
     html.push_str("</div>");
@@ -1049,38 +1078,6 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
     html.push_str("<button class=\"step-btn\" type=\"submit\" aria-label=\"Увеличить\">+</button></form></div></div></div></li>");
 }
 
-fn render_cart_custom_add(html: &mut String, state: &AppState, ctx: &ViewContext) {
-    if state.stores.is_empty() {
-        return;
-    }
-    html.push_str("<details class=\"drawer\"><summary>Добавить вручную</summary>");
-    html.push_str("<form data-partial=\"workspace\" class=\"stack mt-8\" method=\"post\" action=\"/cart/add-custom\">");
-    render_hidden_return_filters(html, ctx);
-    html.push_str("<select name=\"store\" aria-label=\"Магазин\" required>");
-    for store in state.stores.iter().take(60) {
-        let _res = write!(
-            html,
-            "<option value=\"{}\">{} ({:.2} км)</option>",
-            escape_html(&store.id),
-            escape_html(&store.name),
-            store.distance_km
-        );
-    }
-    html.push_str(
-        "</select>\
-        <select name=\"category\" aria-label=\"Категория\">\
-        <option value=\"\">Категория: авто</option>",
-    );
-    render_category_options(html, "");
-    html.push_str("</select>\
-        <input type=\"text\" name=\"name\" placeholder=\"Товар\" aria-label=\"Товар\" required>\
-        <div class=\"row\">\
-        <input class=\"grow\" type=\"text\" name=\"price\" placeholder=\"Цена ₽\" aria-label=\"Цена\" required>\
-        <input class=\"w-qty\" type=\"number\" name=\"qty\" value=\"1\" min=\"1\" max=\"99\" aria-label=\"Количество\">\
-        <button class=\"btn btn-primary\" type=\"submit\">Добавить</button>\
-        </div></form></details>");
-}
-
 fn render_share_card(html: &mut String, share_hash: Option<&str>, ctx: &ViewContext) {
     html.push_str("<div id=\"share\" class=\"card\">");
     html.push_str("<div class=\"card-head\"><h2>Хеш корзины</h2>");
@@ -1140,6 +1137,7 @@ fn render_inspected_preview(
         &ctx.offer_store_filter,
         &ctx.offer_category_filter,
         &ctx.cart_store_filter,
+        ctx.page,
         "share",
     );
     let _res = write!(
@@ -1150,13 +1148,14 @@ fn render_inspected_preview(
         escape_html(&close_href)
     );
     for item in &decoded.items {
+        let display_store = format_store_display_name(&item.store_name);
         let _res = write!(
             html,
             "<li><span>{} × {} — <strong>{}</strong></span><span class=\"muted\">{}</span></li>",
             item.quantity,
             escape_html(&format_kopecks(item.price_kopecks)),
             escape_html(&item.product_name),
-            escape_html(&item.store_name)
+            escape_html(&display_store)
         );
     }
     html.push_str("</ul><form data-partial=\"all\" class=\"group mt-8\" method=\"post\" action=\"/cart/share-action\">");
@@ -1210,12 +1209,10 @@ body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:15
 .group form{margin:0}\
 .grow{flex:1;min-width:0}\
 .w-radius{width:92px}\
-.w-coord{width:140px}\
 .w-cat{width:155px}\
 .w-store{width:185px}\
 .w-sort{width:112px}\
 .w-qty{width:68px}\
-.w-price{width:120px}\
 .mb-12{margin-bottom:12px}\
 .mt-8{margin-top:8px}\
 .mt-4{margin-top:4px}\
@@ -1245,10 +1242,12 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 .banner-error{background:#fef2f2;color:#991b1b;border-color:#fecaca}\
 .muted{color:#64748b}\
 .nowrap{white-space:nowrap}\
-.mobile-dist{display:none;color:#64748b;font-weight:600}\
-.strike{font-size:13px;color:#94a3b8;text-decoration:line-through}\
+.price-now{line-height:1.25}\
+.price-old{display:flex;align-items:center;gap:5px;margin-top:2px;line-height:1.2}\
+.strike{font-size:12px;color:#94a3b8;text-decoration:line-through}\
+.disc-badge{display:inline-block;padding:1px 5px;border-radius:4px;font-size:11px;font-weight:700;background:#fef3c7;color:#92400e;white-space:nowrap}\
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle}\
-.dot-red{background:#dc2626}.dot-green{background:#059669}.dot-amber{background:#d97706}.dot-slate{background:#475569}\
+.dot-red{background:#dc2626}.dot-green{background:#059669}\
 .compare-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px}\
 .compare-item{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px}\
 .compare-best{border-color:#10b981;background:#f0fdf4}\
@@ -1258,9 +1257,16 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 .data-table{width:100%;border-collapse:collapse;font-size:14px}\
 .data-table th,.data-table td{text-align:left;padding:10px 8px;border-bottom:1px solid #e2e8f0;vertical-align:middle}\
 .data-table th{color:#64748b;font-weight:600}\
-.col-thumb{width:68px;padding-right:4px}\
+.col-thumb{width:64px;padding-right:4px}\
+.offers-table .td-price{width:116px}\
+.offers-table .td-store{width:34%}\
+.offers-table .td-action{width:176px}\
 .prod-thumb{display:block;width:56px;height:56px;object-fit:contain;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:2px}\
 .prod-thumb-empty{background:#f8fafc}\
+.pagination{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid #e2e8f0}\
+.page-info{font-size:13px;color:#64748b}\
+.page-btn{padding:6px 11px;font-size:13px}\
+.stores-drawer-body{margin-top:10px}\
 .kpi-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px}\
 .kpi{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;display:flex;justify-content:space-between;align-items:baseline}\
 .kpi span{color:#64748b;font-size:13px}\
@@ -1338,10 +1344,6 @@ input[type=text],input[type=number],select,textarea{font-size:16px;padding:10px 
 .loc-form .btn-primary{flex:1}\
 .bar-presets{width:100%;flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}\
 .bar-presets::-webkit-scrollbar,.compare-grid::-webkit-scrollbar,.filter-row::-webkit-scrollbar{display:none}\
-.coords-form{flex-wrap:wrap}\
-.coords-form .w-coord{flex:1 1 130px;width:auto}\
-.coords-form .w-radius{width:88px}\
-.coords-form .btn-primary{flex:1 1 100%}\
 .search-form{display:grid;grid-template-columns:1fr 1fr;gap:8px}\
 .search-form input[name=\"query\"]{grid-column:1 / -1;width:100%}\
 .search-form .w-cat,.search-form .w-store,.search-form .w-sort,.search-form .btn-primary{width:100%}\
@@ -1356,12 +1358,10 @@ input[type=text],input[type=number],select,textarea{font-size:16px;padding:10px 
 .offers-table td{display:block;padding:0;border:0;min-width:0}\
 .offers-table .td-thumb{grid-area:thumb;width:64px;align-self:start}\
 .offers-table .prod-thumb{width:64px;height:64px}\
-.offers-table .td-price{grid-area:price;white-space:normal;font-size:16px}\
+.offers-table .td-price{grid-area:price;width:auto;white-space:normal;font-size:16px}\
 .offers-table .td-name{grid-area:name;overflow-wrap:anywhere}\
-.offers-table .td-store{grid-area:store;font-size:13px;overflow-wrap:anywhere}\
-.offers-table .mobile-dist{display:inline}\
-.offers-table .td-dist{display:none}\
-.offers-table .td-action{grid-area:action;margin-top:8px;padding-top:8px;border-top:1px solid #f1f5f9}\
+.offers-table .td-store{grid-area:store;width:auto;font-size:13px;overflow-wrap:anywhere}\
+.offers-table .td-action{grid-area:action;width:auto;margin-top:8px;padding-top:8px;border-top:1px solid #f1f5f9}\
 .offers-table .td-action .row{width:100%}\
 .offers-table .td-action .w-qty{width:72px;min-height:40px}\
 .offers-table .td-action .btn-primary{flex:1;min-height:40px}\

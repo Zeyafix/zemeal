@@ -170,19 +170,26 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
         .filter(|hub| round_distance_km(hub.distance / 1000.0) <= pin.radius_km)
         .collect();
 
-    let resolved_coords: Vec<Option<Coordinates>> = thread::scope(|scope| {
+    let hub_probes: Vec<(Option<Coordinates>, bool)> = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(nearby_hubs.len());
         for hub in &nearby_hubs {
-            handles.push(scope.spawn(move || lookup_hub_coords(client, pin, hub)));
+            handles.push(scope.spawn(move || {
+                let coords = lookup_hub_coords(client, pin, hub);
+                let has_catalog = hub_has_catalog(client, hub.alias_id).unwrap_or(true);
+                (coords, has_catalog)
+            }));
         }
         handles
             .into_iter()
-            .map(|handle| handle.join().ok().flatten())
+            .map(|handle| handle.join().unwrap_or((None, true)))
             .collect()
     });
 
     let mut stores = Vec::with_capacity(nearby_hubs.len());
-    for (hub, coords) in nearby_hubs.into_iter().zip(resolved_coords) {
+    for (hub, (coords, has_catalog)) in nearby_hubs.into_iter().zip(hub_probes) {
+        if !has_catalog {
+            continue;
+        }
         let distance_km = round_distance_km(hub.distance / 1000.0);
         let store_id = format!("lenta:{}", hub.alias_id);
         let format_clean = sanitize_text(&hub.format);
@@ -207,8 +214,41 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
     Ok(stores)
 }
 
+fn hub_has_catalog(client: &Client, alias_id: u64) -> Option<bool> {
+    let mut saw_ok = false;
+    for channel in ["locc", "lo"] {
+        for probe_query in ["г", "100"] {
+            let args = serde_json::json!({
+                "query": probe_query,
+                "storeId": alias_id,
+                "channel": channel,
+                "page": 1,
+            });
+            let Ok(text) = call_mcp_tool_with_timeout(
+                client,
+                "storefront_products_search",
+                args,
+                Some(Duration::from_secs(DETAILS_TIMEOUT_SECS)),
+            ) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_str::<SearchProductsEnvelope>(&text) else {
+                continue;
+            };
+            if parsed.error.is_some() {
+                continue;
+            }
+            saw_ok = true;
+            if parsed.data.is_some_and(|data| !data.items.is_empty()) {
+                return Some(true);
+            }
+        }
+    }
+    saw_ok.then_some(false)
+}
+
 #[must_use]
-pub fn format_hub_title(format_code: &str, hub_name: &str) -> (String, String) {
+pub fn format_hub_title(format_code: &str, _hub_name: &str) -> (String, String) {
     let brand = match format_code {
         "hyper" => "Гипер Лента",
         "super" => "Супер Лента",
@@ -219,7 +259,7 @@ pub fn format_hub_title(format_code: &str, hub_name: &str) -> (String, String) {
         "zoo" => "Лента Зоомаркет",
         _ => "Лента",
     };
-    (brand.to_owned(), format!("{brand} ({hub_name})"))
+    (brand.to_owned(), brand.to_owned())
 }
 
 #[must_use]
@@ -315,37 +355,122 @@ pub fn search_store_products(
     client: &Client,
     store: &Store,
     query: &str,
+    max_pages: u32,
 ) -> Result<Vec<ProductOffer>> {
-    let alias_id: u64 = store
+    let alias_id = parse_alias_id(store)?;
+    let pages_cap = max_pages.max(1);
+
+    for channel in ["locc", "lo"] {
+        let first_items = fetch_search_page(client, alias_id, channel, query, 1)?;
+        if first_items.is_empty() {
+            continue;
+        }
+        let mut combined = first_items;
+        if combined.len() >= 10 && pages_cap > 1 {
+            let extra_batches: Vec<Vec<LentaProductItem>> = thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for page in 2..=pages_cap {
+                    handles.push(scope.spawn(move || {
+                        fetch_search_page(client, alias_id, channel, query, page)
+                            .unwrap_or_default()
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok())
+                    .collect()
+            });
+            for batch in extra_batches {
+                combined.extend(batch);
+            }
+        }
+        let deduped = dedup_lenta_items(combined);
+        return Ok(map_products(client, store, alias_id, channel, deduped));
+    }
+
+    Ok(Vec::new())
+}
+
+pub fn browse_store_products(
+    client: &Client,
+    store: &Store,
+    seed_queries: &[&str],
+    pages_per_seed: u32,
+) -> Result<Vec<ProductOffer>> {
+    let alias_id = parse_alias_id(store)?;
+    let pages = pages_per_seed.max(1);
+
+    for channel in ["locc", "lo"] {
+        let batches: Vec<Vec<LentaProductItem>> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for &seed in seed_queries {
+                for page in 1..=pages {
+                    handles.push(scope.spawn(move || {
+                        fetch_search_page(client, alias_id, channel, seed, page).unwrap_or_default()
+                    }));
+                }
+            }
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
+        let mut combined = Vec::new();
+        for batch in batches {
+            combined.extend(batch);
+        }
+        if !combined.is_empty() {
+            let deduped = dedup_lenta_items(combined);
+            return Ok(map_products(client, store, alias_id, channel, deduped));
+        }
+    }
+
+    Ok(Vec::new())
+}
+
+fn parse_alias_id(store: &Store) -> Result<u64> {
+    store
         .external_id
         .parse()
         .map_err(|_| ZemealError::Provider {
             provider: "lenta-mcp".to_owned(),
             message: format!("invalid lenta store id `{}`", store.external_id),
-        })?;
+        })
+}
 
-    for channel in ["locc", "lo"] {
-        let args = serde_json::json!({
-            "query": query,
-            "storeId": alias_id,
-            "channel": channel,
-            "page": 1,
+fn fetch_search_page(
+    client: &Client,
+    alias_id: u64,
+    channel: &str,
+    query: &str,
+    page: u32,
+) -> Result<Vec<LentaProductItem>> {
+    let args = serde_json::json!({
+        "query": query,
+        "storeId": alias_id,
+        "channel": channel,
+        "page": page,
+    });
+    let text = call_mcp_tool(client, "storefront_products_search", args)?;
+    let parsed: SearchProductsEnvelope = serde_json::from_str(&text)?;
+    if let Some(error_msg) = parsed.error {
+        return Err(ZemealError::Provider {
+            provider: "lenta-mcp".to_owned(),
+            message: error_msg,
         });
-        let text = call_mcp_tool(client, "storefront_products_search", args)?;
-        let parsed: SearchProductsEnvelope = serde_json::from_str(&text)?;
-        if let Some(error_msg) = parsed.error {
-            return Err(ZemealError::Provider {
-                provider: "lenta-mcp".to_owned(),
-                message: error_msg,
-            });
-        }
-        let items = parsed.data.map_or_else(Vec::new, |data| data.items);
-        if !items.is_empty() {
-            return Ok(map_products(client, store, alias_id, channel, items));
+    }
+    Ok(parsed.data.map_or_else(Vec::new, |data| data.items))
+}
+
+fn dedup_lenta_items(items: Vec<LentaProductItem>) -> Vec<LentaProductItem> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.id) {
+            out.push(item);
         }
     }
-
-    Ok(Vec::new())
+    out
 }
 
 #[must_use]

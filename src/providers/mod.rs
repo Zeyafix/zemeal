@@ -14,8 +14,8 @@ use reqwest::blocking::Client;
 use crate::error::{Result, ZemealError};
 use crate::geo::LocationPin;
 use crate::model::{
-    CatalogCapability, LocalFeed, ManualPrice, ProductCategory, ProductOffer, ProviderReport,
-    Store, StoreComparisonRow, StoreSource,
+    BROAD_BROWSE_QUERIES, CatalogCapability, LocalFeed, ManualPrice, ProductCategory, ProductOffer,
+    ProviderReport, Store, StoreComparisonRow, StoreSource, offer_name_matches_query,
 };
 use crate::state::AppState;
 
@@ -57,7 +57,8 @@ pub fn discover_nearby_stores(
     let mut reports = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    let (lenta_res, overpass_res) = run_remote_store_discovery(client, pin);
+    let query_overpass = !feeds.is_empty() || !manual_prices.is_empty();
+    let (lenta_res, overpass_res) = run_remote_store_discovery(client, pin, query_overpass);
     {
         let mut target = MergeTarget {
             pin,
@@ -69,12 +70,14 @@ pub fn discover_nearby_stores(
             reports: &mut reports,
         };
         merge_provider_stores(lenta_res, StoreSource::LentaMcp, "lenta-mcp", &mut target);
-        merge_provider_stores(
-            overpass_res,
-            StoreSource::OsmOverpass,
-            "osm-overpass",
-            &mut target,
-        );
+        if let Some(overpass_outcome) = overpass_res {
+            merge_provider_stores(
+                overpass_outcome,
+                StoreSource::OsmOverpass,
+                "osm-overpass",
+                &mut target,
+            );
+        }
     }
 
     let feed_stores = local_feed::stores_from_feeds(feeds, pin);
@@ -93,6 +96,7 @@ pub fn discover_nearby_stores(
         });
     }
 
+    stores.retain(Store::has_catalog);
     stores.sort_by(|left, right| {
         left.distance_km
             .total_cmp(&right.distance_km)
@@ -105,20 +109,24 @@ pub fn discover_nearby_stores(
 fn run_remote_store_discovery(
     client: &Client,
     pin: &LocationPin,
-) -> (Result<Vec<Store>>, Result<Vec<Store>>) {
+    query_overpass: bool,
+) -> (Result<Vec<Store>>, Option<Result<Vec<Store>>>) {
     thread::scope(|scope| {
         let lenta_handle = scope.spawn(|| lenta_mcp::resolve_nearby_stores(client, pin));
-        let overpass_handle = scope.spawn(|| overpass::fetch_nearby_stores(client, pin));
+        let overpass_handle =
+            query_overpass.then(|| scope.spawn(|| overpass::fetch_nearby_stores(client, pin)));
         let lenta_out = lenta_handle.join().unwrap_or_else(|_| {
             Err(ZemealError::Provider {
                 provider: "lenta-mcp".to_owned(),
                 message: "worker thread failed".to_owned(),
             })
         });
-        let overpass_out = overpass_handle.join().unwrap_or_else(|_| {
-            Err(ZemealError::Provider {
-                provider: "osm-overpass".to_owned(),
-                message: "worker thread failed".to_owned(),
+        let overpass_out = overpass_handle.map(|handle| {
+            handle.join().unwrap_or_else(|_| {
+                Err(ZemealError::Provider {
+                    provider: "osm-overpass".to_owned(),
+                    message: "worker thread failed".to_owned(),
+                })
             })
         });
         (lenta_out, overpass_out)
@@ -212,9 +220,19 @@ pub fn aggregate_offers(
 ) -> (Vec<ProductOffer>, Vec<ProviderReport>) {
     let scoped_stores: Vec<Store> = stores
         .iter()
-        .filter(|store| query.store_filter.is_none_or(|target| store.id == target))
+        .filter(|store| {
+            store.has_catalog() && query.store_filter.is_none_or(|target| store.id == target)
+        })
         .cloned()
         .collect();
+
+    let trimmed_text = query.text.trim();
+    let has_text_query = !trimmed_text.is_empty();
+    let effective_category = if has_text_query {
+        None
+    } else {
+        query.category_filter
+    };
 
     let lenta_stores: Vec<&Store> = scoped_stores
         .iter()
@@ -230,7 +248,8 @@ pub fn aggregate_offers(
         pin,
         &scoped_stores,
         &lenta_stores,
-        query.text,
+        trimmed_text,
+        effective_category,
         query_open_prices,
     );
 
@@ -252,7 +271,7 @@ pub fn aggregate_offers(
     }
 
     let local_offers =
-        local_feed::search_feeds_and_manual(&scoped_stores, feeds, manual_prices, query.text);
+        local_feed::search_feeds_and_manual(&scoped_stores, feeds, manual_prices, trimmed_text);
     let local_count = local_offers.len();
     offers.extend(local_offers);
     reports.push(ProviderReport {
@@ -262,9 +281,15 @@ pub fn aggregate_offers(
         warning: None,
     });
 
-    if let Some(target_cat) = query.category_filter {
+    if has_text_query {
+        offers.retain(|offer| offer_name_matches_query(&offer.name, trimmed_text));
+    } else if let Some(target_cat) = effective_category {
         offers.retain(|offer| offer.effective_category() == target_cat);
     }
+
+    let mut seen_offer_keys = HashSet::with_capacity(offers.len());
+    offers
+        .retain(|offer| seen_offer_keys.insert((offer.store_id.clone(), offer.product_id.clone())));
 
     finalize_offers(&mut offers, query.sort);
     (offers, reports)
@@ -278,19 +303,32 @@ fn run_remote_offer_search<'a>(
     scoped_stores: &[Store],
     lenta_stores: &[&'a Store],
     query_text: &str,
+    category_filter: Option<ProductCategory>,
     query_open_prices: bool,
 ) -> (
     Vec<LentaSearchOutcome<'a>>,
     Option<Result<Vec<ProductOffer>>>,
 ) {
+    let single_store = lenta_stores.len() <= 1;
+    let search_pages = if single_store { 5 } else { 3 };
+    let browse_pages = if single_store || category_filter.is_some() {
+        2
+    } else {
+        1
+    };
+    let seed_queries =
+        category_filter.map_or(BROAD_BROWSE_QUERIES, ProductCategory::browse_queries);
+
     thread::scope(|scope| {
         let mut lenta_handles = Vec::with_capacity(lenta_stores.len());
         for &store in lenta_stores {
             lenta_handles.push(scope.spawn(move || {
-                (
-                    store.id.as_str(),
-                    lenta_mcp::search_store_products(client, store, query_text),
-                )
+                let res = if query_text.is_empty() {
+                    lenta_mcp::browse_store_products(client, store, seed_queries, browse_pages)
+                } else {
+                    lenta_mcp::search_store_products(client, store, query_text, search_pages)
+                };
+                (store.id.as_str(), res)
             }));
         }
         let op_handle = query_open_prices.then(|| {

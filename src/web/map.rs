@@ -205,7 +205,7 @@ pub fn render_overlay_svg(
         );
     }
 
-    for store in stores {
+    for store in stores.iter().filter(|store| store.has_catalog()) {
         let Some(coords) = store.coords else {
             continue;
         };

@@ -61,6 +61,26 @@ pub struct Store {
     pub capability: CatalogCapability,
 }
 
+impl Store {
+    #[must_use]
+    pub const fn has_catalog(&self) -> bool {
+        !matches!(self.capability, CatalogCapability::DiscoveryOnly)
+    }
+}
+
+pub const BROAD_BROWSE_QUERIES: &[&str] = &[
+    "молоко",
+    "хлеб",
+    "сыр",
+    "овощи",
+    "курица",
+    "вода",
+    "масло",
+    "шоколад",
+    "крупа",
+    "чай",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProductCategory {
@@ -130,6 +150,28 @@ impl ProductCategory {
             Self::Sweets => "шоколад",
             Self::Household => "мыло",
             Self::Other => "",
+        }
+    }
+
+    #[must_use]
+    pub const fn browse_queries(self) -> &'static [&'static str] {
+        match self {
+            Self::Dairy => &["молоко", "сыр", "творог", "йогурт", "сметана", "яйцо"],
+            Self::Bakery => &["хлеб", "батон", "булочка", "лаваш", "торт", "слойка"],
+            Self::Produce => &["овощи", "фрукты", "лук", "яблоки", "картофель", "томаты"],
+            Self::Meat => &["курица", "мясо", "колбаса", "рыба", "фарш", "сосиски"],
+            Self::Grocery => &["крупа", "макароны", "масло", "соус", "консервы", "сахар"],
+            Self::Drinks => &["вода", "сок", "чай", "кофе", "лимонад", "напиток"],
+            Self::Sweets => &[
+                "шоколад",
+                "конфеты",
+                "печенье",
+                "чипсы",
+                "мороженое",
+                "вафли",
+            ],
+            Self::Household => &["мыло", "шампунь", "бумага", "порошок", "салфетки", "гель"],
+            Self::Other => &["г", "мл", "100", "500", "корм", "сыр"],
         }
     }
 
@@ -697,4 +739,69 @@ pub fn sanitize_https_url(input: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+#[must_use]
+pub fn format_store_display_name(raw: &str) -> String {
+    let mut text = raw.trim();
+    while let Some(stripped) = text.strip_suffix(')') {
+        let Some(open_idx) = stripped.rfind('(') else {
+            break;
+        };
+        let Some(inside) = stripped.get(open_idx + 1..) else {
+            break;
+        };
+        if !contains_store_identifier(inside) {
+            break;
+        }
+        let Some(prefix) = stripped.get(..open_idx) else {
+            break;
+        };
+        text = prefix.trim_end();
+    }
+    text.to_owned()
+}
+
+fn contains_store_identifier(segment: &str) -> bool {
+    let upper = segment.to_uppercase();
+    let has_tk = upper.split(|ch: char| !ch.is_alphanumeric()).any(|token| {
+        token
+            .strip_prefix("ТК")
+            .or_else(|| token.strip_prefix("TK"))
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+    });
+    let has_hash_num = segment.split_whitespace().any(|token| {
+        token
+            .strip_prefix('#')
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+    });
+    has_tk || has_hash_num
+}
+
+#[must_use]
+pub fn offer_name_matches_query(name: &str, query: &str) -> bool {
+    let normalized_name = normalize_search_text(name);
+    let normalized_query = normalize_search_text(query);
+    let tokens: Vec<&str> = normalized_query.split_whitespace().collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.into_iter().all(|token| {
+        if normalized_name.contains(token) {
+            return true;
+        }
+        let char_count = token.chars().count();
+        if char_count >= 5
+            && token.chars().all(char::is_alphabetic)
+            && let Some((last_idx, _)) = token.char_indices().last()
+            && let Some(stem) = token.get(..last_idx)
+        {
+            return normalized_name.contains(stem);
+        }
+        false
+    })
+}
+
+fn normalize_search_text(input: &str) -> String {
+    input.trim().to_lowercase().replace('ё', "е")
 }

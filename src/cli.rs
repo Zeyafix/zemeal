@@ -11,8 +11,8 @@ use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin, validate_radius_km};
 use crate::model::{
     CatalogCapability, ManualPrice, ProductCategory, ProductOffer, ProviderReport, Store,
-    StoreComparisonRow, StoreSource, format_kopecks, format_price_label, parse_rubles_to_kopecks,
-    sanitize_text,
+    StoreComparisonRow, StoreSource, format_kopecks, format_price_label, format_store_display_name,
+    parse_rubles_to_kopecks, sanitize_text,
 };
 use crate::providers::{
     OfferQuery, OfferSort, aggregate_offers, build_http_client, compare_offers_by_store,
@@ -176,7 +176,7 @@ pub struct StoresListArgs {
     #[arg(long)]
     pub catalog_only: bool,
 
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = 50)]
     pub limit: usize,
 }
 
@@ -200,8 +200,11 @@ pub struct ProductsSearchArgs {
     #[arg(long, value_enum, default_value_t = SortArg::Price)]
     pub sort: SortArg,
 
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = 50)]
     pub limit: usize,
+
+    #[arg(long, default_value_t = 1)]
+    pub page: usize,
 }
 
 #[derive(Debug, Args)]
@@ -467,24 +470,27 @@ fn handle_stores(
         StoresAction::List(args) => {
             let brand_filter = args.brand.as_deref().map(str::to_lowercase);
             let source_filter = args.source.map(StoreSource::from);
+            let catalog_total = state.stores.iter().filter(|s| s.has_catalog()).count();
             let filtered: Vec<&Store> = state
                 .stores
                 .iter()
                 .filter(|store| {
-                    source_filter.is_none_or(|expected| store.source == expected)
-                        && (!args.catalog_only
-                            || store.capability != CatalogCapability::DiscoveryOnly)
+                    store.has_catalog()
+                        && source_filter.is_none_or(|expected| store.source == expected)
+                        && (!args.catalog_only || store.has_catalog())
                         && brand_filter.as_deref().is_none_or(|needle| {
                             store
                                 .brand
                                 .as_deref()
                                 .is_some_and(|brand| brand.to_lowercase().contains(needle))
-                                || store.name.to_lowercase().contains(needle)
+                                || format_store_display_name(&store.name)
+                                    .to_lowercase()
+                                    .contains(needle)
                         })
                 })
                 .take(args.limit)
                 .collect();
-            emit_stores_list(&filtered, state.stores.len(), format)
+            emit_stores_list(&filtered, catalog_total, format)
         }
         StoresAction::Clear => {
             let removed = state.stores.len();
@@ -517,12 +523,17 @@ fn handle_products(
 
     match action {
         ProductsAction::Search(args) => {
-            let category_filter = parse_optional_category(args.category.as_deref())?;
-            let search_text = resolve_search_text(&args.query, category_filter)?;
+            let raw_query = sanitize_text(&args.query);
+            let requested_category = parse_optional_category(args.category.as_deref())?;
+            let effective_category = if raw_query.is_empty() {
+                requested_category
+            } else {
+                None
+            };
             let query = OfferQuery {
-                text: &search_text,
+                text: &raw_query,
                 store_filter: args.store.as_deref(),
-                category_filter,
+                category_filter: effective_category,
                 sort: OfferSort::from(args.sort),
             };
             let (offers, reports) = aggregate_offers(
@@ -533,15 +544,23 @@ fn handle_products(
                 &state.manual_prices,
                 query,
             );
-            state.last_query = Some(search_text.clone());
+            state.last_query = (!raw_query.is_empty()).then_some(raw_query.clone());
             state.last_offers = offers;
             let _backfilled = state.cart.backfill_images_from_offers(&state.last_offers);
             state.save(state_path)?;
 
-            let shown: Vec<ProductOffer> =
-                state.last_offers.iter().take(args.limit).cloned().collect();
+            let page_size = args.limit.max(1);
+            let start = args.page.saturating_sub(1).saturating_mul(page_size);
+            let shown: Vec<ProductOffer> = state
+                .last_offers
+                .get(start..)
+                .unwrap_or(&[])
+                .iter()
+                .take(page_size)
+                .cloned()
+                .collect();
             emit_products_search(
-                &search_text,
+                &raw_query,
                 state.last_offers.len(),
                 &shown,
                 &reports,
@@ -937,7 +956,7 @@ fn emit_stores_refresh(
                     store.distance_km,
                     store.id,
                     store.capability.to_string(),
-                    store.name,
+                    format_store_display_name(&store.name),
                     store.address
                 )?;
             }
@@ -966,7 +985,7 @@ fn emit_stores_list(stores: &[&Store], total: usize, format: OutputFormat) -> Re
                     store.distance_km,
                     store.id,
                     store.capability.to_string(),
-                    store.name,
+                    format_store_display_name(&store.name),
                     store.address
                 )?;
             }
@@ -1009,7 +1028,7 @@ fn emit_products_search(
                     format_price_label(offer.price_kopecks, offer.is_weight),
                     discount_tag,
                     offer.store_distance_km,
-                    offer.store_name,
+                    format_store_display_name(&offer.store_name),
                     offer.name,
                     offer.source
                 )?;
@@ -1046,7 +1065,7 @@ fn emit_products_compare(
                     "  [{marker}] {:>14} | {:>5.2} km | {} ({}) | {} ({} offers, id={})",
                     format_price_label(row.cheapest_price_kopecks, row.cheapest_is_weight),
                     row.store_distance_km,
-                    row.store_name,
+                    format_store_display_name(&row.store_name),
                     row.store_address,
                     row.cheapest_product_name,
                     row.matching_offers,
@@ -1065,21 +1084,6 @@ fn parse_optional_category(raw: Option<&str>) -> Result<Option<ProductCategory>>
     ProductCategory::parse_slug(text)
         .map(Some)
         .ok_or_else(|| ZemealError::InvalidInput(format!("unknown category `{text}`")))
-}
-
-fn resolve_search_text(raw_query: &str, category: Option<ProductCategory>) -> Result<String> {
-    let cleaned = sanitize_text(raw_query);
-    if !cleaned.is_empty() {
-        return Ok(cleaned);
-    }
-    if let Some(cat) = category
-        && !cat.default_query().is_empty()
-    {
-        return Ok(cat.default_query().to_owned());
-    }
-    Err(ZemealError::InvalidInput(
-        "search query or category is required".to_owned(),
-    ))
 }
 
 fn emit_cart_summary(
@@ -1127,7 +1131,7 @@ fn emit_cart_summary(
                     format_kopecks(item.price_kopecks),
                     format_kopecks(item.line_total_kopecks()),
                     item.product_name,
-                    item.store_name,
+                    format_store_display_name(&item.store_name),
                     item.effective_category().label(),
                     note
                 )?;
@@ -1179,7 +1183,7 @@ fn emit_decoded_cart(decoded: &DecodedSharedCart, format: OutputFormat) -> Resul
                     "  {} x {} | {} | {}",
                     item.quantity,
                     format_kopecks(item.price_kopecks),
-                    item.store_name,
+                    format_store_display_name(&item.store_name),
                     item.product_name
                 )?;
             }

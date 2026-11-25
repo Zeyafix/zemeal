@@ -202,6 +202,11 @@ fn serve_index(
         .map(|val| val.trim().to_owned())
         .filter(|val| is_safe_store_id(val))
         .unwrap_or_default();
+    let page = query
+        .get("page")
+        .and_then(|val| val.trim().parse::<usize>().ok())
+        .filter(|val| *val >= 1)
+        .unwrap_or(1);
     let selected_sort = if session.selected_sort.is_empty() {
         "price".to_owned()
     } else {
@@ -218,9 +223,9 @@ fn serve_index(
         offer_store_filter,
         offer_category_filter,
         cart_store_filter,
+        page,
         selected_sort,
         brand_filter: query.get("brand").cloned().unwrap_or_default(),
-        catalog_only: query.get("catalog_only").is_some_and(|v| v == "1"),
         inspected_hash: inspected_raw,
         inspected_cart,
         origin_url: origin_url.to_owned(),
@@ -347,6 +352,14 @@ fn build_safe_redirect(path: &str, form: &HashMap<String, String>, is_partial: b
         if is_safe_store_id(trimmed) {
             pairs.push(("cart_store", trimmed.to_owned()));
         }
+    }
+    if !path.starts_with("/products/")
+        && let Some(page_num) = form
+            .get("return_page")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|val| *val > 1)
+    {
+        pairs.push(("page", page_num.to_string()));
     }
 
     let mut url = if pairs.is_empty() {
@@ -617,20 +630,13 @@ fn post_products_search(
         .get("query")
         .map(|val| sanitize_text(val))
         .unwrap_or_default();
-    let category_filter = form
+    let requested_category = form
         .get("category")
         .and_then(|raw| ProductCategory::parse_slug(raw));
-    let query_text = if raw_query.is_empty() {
-        match category_filter {
-            Some(cat) if !cat.default_query().is_empty() => cat.default_query().to_owned(),
-            _ => {
-                return Err(ZemealError::InvalidInput(
-                    "введите название товара или выберите категорию".to_owned(),
-                ));
-            }
-        }
+    let effective_category = if raw_query.is_empty() {
+        requested_category
     } else {
-        raw_query
+        None
     };
     let sort_raw = form.get("sort").map_or("price", String::as_str);
     let sort = match sort_raw {
@@ -647,16 +653,20 @@ fn post_products_search(
     let pin = state.location.clone().ok_or(ZemealError::LocationNotSet)?;
     let client = build_http_client()?;
 
-    if state.stores.is_empty() {
+    if !state.stores.iter().any(crate::model::Store::has_catalog) {
         let (stores, _rep) =
             discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices, &[]);
         state.stores = stores;
     }
 
-    let valid_store_filter =
-        store_filter.filter(|target| state.stores.iter().any(|store| store.id == *target));
+    let valid_store_filter = store_filter.filter(|target| {
+        state
+            .stores
+            .iter()
+            .any(|store| store.has_catalog() && store.id == *target)
+    });
     session.selected_search_store = valid_store_filter.clone().unwrap_or_default();
-    if let Some(cat) = category_filter {
+    if let Some(cat) = effective_category {
         cat.slug().clone_into(&mut session.selected_search_category);
     } else {
         session.selected_search_category.clear();
@@ -664,9 +674,9 @@ fn post_products_search(
     sort_raw.clone_into(&mut session.selected_sort);
 
     let query = OfferQuery {
-        text: &query_text,
+        text: &raw_query,
         store_filter: valid_store_filter.as_deref(),
-        category_filter,
+        category_filter: effective_category,
         sort,
     };
     let (offers, reports) = aggregate_offers(
@@ -678,15 +688,17 @@ fn post_products_search(
         query,
     );
     let count = offers.len();
-    state.last_query = Some(query_text.clone());
+    state.last_query = (!raw_query.is_empty()).then_some(raw_query.clone());
     state.last_offers = offers;
     let _backfilled = state.cart.backfill_images_from_offers(&state.last_offers);
     state.save(state_path)?;
     session.reports = reports;
 
-    Ok(format!(
-        "По запросу «{query_text}» найдено предложений: {count}"
-    ))
+    Ok(if raw_query.is_empty() {
+        format!("Найдено предложений: {count}")
+    } else {
+        format!("По запросу «{raw_query}» найдено предложений: {count}")
+    })
 }
 
 fn post_cart_add(form: &HashMap<String, String>, state_path: &Path) -> Result<String> {

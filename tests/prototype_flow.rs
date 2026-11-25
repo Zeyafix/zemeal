@@ -10,15 +10,18 @@ use zemeal::error::{Result, ZemealError};
 use zemeal::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin, haversine_distance_km};
 use zemeal::model::{
     CatalogCapability, LocalFeed, LocalFeedOffer, ManualPrice, ProductCategory, ProductOffer,
-    Store, StoreSource, format_kopecks, parse_rubles_to_kopecks,
+    Store, StoreSource, format_kopecks, format_store_display_name, offer_name_matches_query,
+    parse_rubles_to_kopecks,
 };
 use zemeal::providers::{
     OfferSort, compare_offers_by_store, finalize_offers, lenta_mcp, local_feed,
 };
 use zemeal::share::{decode_cart, encode_cart};
 use zemeal::state::AppState;
-use zemeal::web::map::{MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport, click_to_coordinates};
-use zemeal::web::render::{ViewContext, escape_html, render_page};
+use zemeal::web::map::{
+    MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport, click_to_coordinates, render_overlay_svg,
+};
+use zemeal::web::render::{OFFERS_PAGE_SIZE, ViewContext, escape_html, render_page};
 
 fn sample_test_pin() -> Result<LocationPin> {
     let coords = Coordinates::new(59.847_993_4, 30.261_357_2)?;
@@ -341,7 +344,23 @@ fn web_map_center_click_preserves_coordinates_and_html_escapes_scripts() -> Resu
 
     let (brand, title) = lenta_mcp::format_hub_title("dy", "ТК1507");
     assert_eq!(brand, "Дом Лента (DIY)");
-    assert_eq!(title, "Дом Лента (DIY) (ТК1507)");
+    assert_eq!(title, "Дом Лента (DIY)");
+    assert_eq!(
+        format_store_display_name("Гипер Лента (ТК363)"),
+        "Гипер Лента"
+    );
+    assert_eq!(
+        format_store_display_name("Дом Лента (DIY) (ТК1507)"),
+        "Дом Лента (DIY)"
+    );
+    assert_eq!(format_store_display_name("Лента (hyper, ТК363)"), "Лента");
+    assert!(offer_name_matches_query("Молоко 2,5% 1л", "молоко"));
+    assert!(!offer_name_matches_query("Сметана 15%", "молоко"));
+    assert!(!offer_name_matches_query(
+        "Капуста белокочанная, весовая",
+        "овощи"
+    ));
+    assert!(offer_name_matches_query("Яблоко красное", "яблоки"));
     assert_eq!(
         lenta_mcp::normalize_address_for_geocode(
             "Санкт-Петербург, пр-кт Ветеранов, 55,лит.А,пом.1-Н"
@@ -491,9 +510,9 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         offer_store_filter: String::new(),
         offer_category_filter: String::new(),
         cart_store_filter: String::new(),
+        page: 1,
         selected_sort: "price".to_owned(),
         brand_filter: String::new(),
-        catalog_only: false,
         inspected_hash: None,
         inspected_cart: None,
         origin_url: "http://127.0.0.1:8080".to_owned(),
@@ -612,9 +631,9 @@ fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Resul
         offer_store_filter: String::new(),
         offer_category_filter: String::new(),
         cart_store_filter: String::new(),
+        page: 1,
         selected_sort: "price".to_owned(),
         brand_filter: String::new(),
-        catalog_only: false,
         inspected_hash: None,
         inspected_cart: None,
         origin_url: "http://127.0.0.1:8080".to_owned(),
@@ -670,5 +689,107 @@ fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Resul
 
     state.cart.set_quantity(&milk_id, 1)?;
     assert_eq!(state.cart.items.first().map(|item| item.quantity), Some(1));
+    Ok(())
+}
+
+#[test]
+fn web_render_pagination_50_hides_empty_stores_and_cleans_ui() -> Result<()> {
+    let pin = sample_test_pin()?;
+    let camera = MapCamera::for_pin(&pin);
+    let mut stores = sample_stores();
+    stores.push(Store {
+        id: "osm:node:9999".to_owned(),
+        name: "Пустой Магазин OSM".to_owned(),
+        brand: None,
+        address: "улица Тестовая, 1".to_owned(),
+        coords: Some(pin.coords),
+        distance_km: 0.1,
+        source: StoreSource::OsmOverpass,
+        external_id: "9999".to_owned(),
+        osm_type: Some("NODE".to_owned()),
+        osm_id: Some(9999),
+        format_tag: Some("convenience".to_owned()),
+        capability: CatalogCapability::DiscoveryOnly,
+    });
+
+    let mut offers = Vec::with_capacity(OFFERS_PAGE_SIZE + 5);
+    for idx in 1..=(OFFERS_PAGE_SIZE + 5) {
+        offers.push(ProductOffer {
+            offer_id: format!("o{idx}"),
+            store_id: "lenta:2337".to_owned(),
+            store_name: "Гипер Лента (ТК363)".to_owned(),
+            store_address: "бульвар Новаторов, 45".to_owned(),
+            store_distance_km: 0.32,
+            product_id: format!("lenta-sku:{idx}"),
+            name: format!("Товар тестовый #{idx}"),
+            unit: None,
+            barcode: None,
+            price_kopecks: 9999,
+            regular_price_kopecks: Some(12999),
+            discount_percent: Some(23),
+            stock: None,
+            url: None,
+            image_url: None,
+            category: Some(ProductCategory::Grocery),
+            is_weight: false,
+            source: "lenta-mcp:locc".to_owned(),
+        });
+    }
+
+    let state = AppState {
+        location: Some(pin.clone()),
+        stores: stores.clone(),
+        last_offers: offers,
+        ..AppState::default()
+    };
+    let ctx_p1 = ViewContext {
+        camera,
+        notice: None,
+        error: None,
+        reports: Vec::new(),
+        store_filter: String::new(),
+        category_filter: String::new(),
+        offer_store_filter: String::new(),
+        offer_category_filter: String::new(),
+        cart_store_filter: String::new(),
+        page: 1,
+        selected_sort: "price".to_owned(),
+        brand_filter: String::new(),
+        inspected_hash: None,
+        inspected_cart: None,
+        origin_url: "http://127.0.0.1:8080".to_owned(),
+    };
+    let html_p1 = render_page(&state, &ctx_p1);
+    assert!(!html_p1.contains("Пустой Магазин OSM"));
+    assert!(!html_p1.contains("(ТК363)"));
+    assert!(html_p1.contains("Гипер Лента"));
+    assert!(!html_p1.contains("Координаты"));
+    assert!(!html_p1.contains("Добавить вручную"));
+    assert!(!html_p1.contains("Свои цены"));
+    assert!(
+        html_p1.contains("<details id=\"stores\" class=\"drawer\"><summary>Магазины (3)</summary>")
+    );
+    let offers_p1 = extract_section(
+        &html_p1,
+        "<table class=\"data-table offers-table\">",
+        "</table>",
+    );
+    assert!(!offers_p1.contains("<th>Км</th>"));
+    assert!(!offers_p1.contains("td-dist"));
+    assert!(offers_p1.contains("class=\"disc-badge\""));
+    assert!(html_p1.contains("1–50 из 55"));
+    assert!(html_p1.contains("page=2"));
+    assert!(html_p1.contains("Товар тестовый #50"));
+    assert!(!html_p1.contains("Товар тестовый #51"));
+
+    let ctx_p2 = ViewContext { page: 2, ..ctx_p1 };
+    let html_p2 = render_page(&state, &ctx_p2);
+    assert!(html_p2.contains("51–55 из 55"));
+    assert!(html_p2.contains("Товар тестовый #51"));
+    assert!(html_p2.contains("Товар тестовый #55"));
+    assert!(!html_p2.contains("Товар тестовый #50"));
+
+    let svg = render_overlay_svg(camera, Some(&pin), &stores);
+    assert!(!svg.contains("#475569"));
     Ok(())
 }
