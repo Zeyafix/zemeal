@@ -306,22 +306,7 @@ fn render_banners(html: &mut String, ctx: &ViewContext) {
 fn render_products_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
     let last_q = state.last_query.as_deref().unwrap_or("");
     html.push_str("<div id=\"products\" class=\"card\">");
-    html.push_str("<div class=\"card-head\"><h2>Товары</h2><div class=\"group quick-row\">");
-    for sample in ["молоко", "вода", "хлеб", "сыр", "масло"] {
-        let _res = write!(
-            html,
-            "<form data-partial=\"workspace\" method=\"post\" action=\"/products/search\">\
-            <input type=\"hidden\" name=\"query\" value=\"{sample}\">\
-            <input type=\"hidden\" name=\"store\" value=\"{}\">\
-            <input type=\"hidden\" name=\"sort\" value=\"{}\">\
-            <input type=\"hidden\" name=\"return_cart_store\" value=\"{}\">\
-            <button class=\"btn btn-ghost\" type=\"submit\">{sample}</button></form>",
-            escape_html(&ctx.store_filter),
-            escape_html(&ctx.selected_sort),
-            escape_html(&ctx.cart_store_filter)
-        );
-    }
-    html.push_str("</div></div>");
+    html.push_str("<div class=\"card-head\"><h2>Товары</h2></div>");
 
     let price_sel = if ctx.selected_sort == "distance" || ctx.selected_sort == "store" {
         ""
@@ -1352,12 +1337,11 @@ input[type=text],input[type=number],select,textarea{font-size:16px;padding:10px 
 .loc-form .w-radius{width:88px}\
 .loc-form .btn-primary{flex:1}\
 .bar-presets{width:100%;flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}\
-.bar-presets::-webkit-scrollbar,.quick-row::-webkit-scrollbar,.compare-grid::-webkit-scrollbar,.filter-row::-webkit-scrollbar{display:none}\
+.bar-presets::-webkit-scrollbar,.compare-grid::-webkit-scrollbar,.filter-row::-webkit-scrollbar{display:none}\
 .coords-form{flex-wrap:wrap}\
 .coords-form .w-coord{flex:1 1 130px;width:auto}\
 .coords-form .w-radius{width:88px}\
 .coords-form .btn-primary{flex:1 1 100%}\
-.quick-row{width:100%;flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}\
 .search-form{display:grid;grid-template-columns:1fr 1fr;gap:8px}\
 .search-form input[name=\"query\"]{grid-column:1 / -1;width:100%}\
 .search-form .w-cat,.search-form .w-store,.search-form .w-sort,.search-form .btn-primary{width:100%}\

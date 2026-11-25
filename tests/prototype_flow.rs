@@ -513,6 +513,7 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     assert!(!html_all.contains("Осталось"));
     assert!(!html_all.contains("Отменить"));
     assert!(!html_all.contains("store-group"));
+    assert!(!html_all.contains("quick-row"));
     assert!(html_all.contains("https://cdn.api.lenta.com/sample-milk.webp"));
     assert!(!html_all.contains("javascript:alert(1)"));
     assert!(html_all.contains("prod-thumb-empty"));
