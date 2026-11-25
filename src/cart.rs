@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZemealError};
-use crate::model::{ProductOffer, Store, sanitize_text};
+use crate::model::{ProductCategory, ProductOffer, Store, sanitize_text};
 
 const MAX_UNDO_HISTORY: usize = 50;
 
@@ -30,9 +30,17 @@ pub struct CartItem {
     pub checked: bool,
     pub source: String,
     pub note: Option<String>,
+    #[serde(default)]
+    pub category: Option<ProductCategory>,
 }
 
 impl CartItem {
+    #[must_use]
+    pub fn effective_category(&self) -> ProductCategory {
+        self.category
+            .unwrap_or_else(|| ProductCategory::classify_name(&self.product_name))
+    }
+
     #[must_use]
     pub fn line_total_kopecks(&self) -> u64 {
         self.price_kopecks.saturating_mul(u64::from(self.quantity))
@@ -69,6 +77,16 @@ pub struct CartSummary {
     pub groups: Vec<CartStoreGroup>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CustomCartItem<'a> {
+    pub product_name: &'a str,
+    pub price_kopecks: u64,
+    pub quantity: u32,
+    pub unit: Option<String>,
+    pub note: Option<String>,
+    pub category: Option<ProductCategory>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cart {
     pub items: Vec<CartItem>,
@@ -96,6 +114,9 @@ impl Cart {
             existing.quantity = existing.quantity.saturating_add(quantity);
             existing.price_kopecks = offer.price_kopecks;
             existing.regular_price_kopecks = offer.regular_price_kopecks;
+            if existing.category.is_none() {
+                existing.category = Some(offer.effective_category());
+            }
             if let Some(new_note) = note {
                 let cleaned = sanitize_text(&new_note);
                 if !cleaned.is_empty() {
@@ -125,24 +146,17 @@ impl Cart {
             checked: false,
             source: offer.source.clone(),
             note: cleaned_note,
+            category: Some(offer.effective_category()),
         });
 
         Ok(item_id)
     }
 
-    pub fn add_custom(
-        &mut self,
-        store: &Store,
-        product_name: &str,
-        price_kopecks: u64,
-        quantity: u32,
-        unit: Option<String>,
-        note: Option<String>,
-    ) -> Result<String> {
-        if quantity == 0 {
-            return Err(ZemealError::InvalidQuantity(quantity));
+    pub fn add_custom(&mut self, store: &Store, input: CustomCartItem<'_>) -> Result<String> {
+        if input.quantity == 0 {
+            return Err(ZemealError::InvalidQuantity(input.quantity));
         }
-        let cleaned_name = sanitize_text(product_name);
+        let cleaned_name = sanitize_text(input.product_name);
         if cleaned_name.is_empty() {
             return Err(ZemealError::InvalidInput(
                 "product name must not be empty".to_owned(),
@@ -152,12 +166,17 @@ impl Cart {
         self.push_undo_snapshot();
         let item_id = self.allocate_item_id();
         let product_id = format!("custom-{item_id}");
-        let cleaned_unit = unit
+        let cleaned_unit = input
+            .unit
             .map(|value| sanitize_text(&value))
             .filter(|value| !value.is_empty());
-        let cleaned_note = note
+        let cleaned_note = input
+            .note
             .map(|value| sanitize_text(&value))
             .filter(|value| !value.is_empty());
+        let resolved_category = input
+            .category
+            .unwrap_or_else(|| ProductCategory::classify_name(&cleaned_name));
 
         self.items.push(CartItem {
             id: item_id.clone(),
@@ -168,12 +187,13 @@ impl Cart {
             product_id,
             product_name: cleaned_name,
             unit: cleaned_unit,
-            price_kopecks,
+            price_kopecks: input.price_kopecks,
             regular_price_kopecks: None,
-            quantity,
+            quantity: input.quantity,
             checked: false,
             source: "manual-note".to_owned(),
             note: cleaned_note,
+            category: Some(resolved_category),
         });
 
         Ok(item_id)

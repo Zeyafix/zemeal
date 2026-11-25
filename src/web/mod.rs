@@ -9,12 +9,12 @@ use std::thread;
 use chrono::Utc;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use crate::cart::ImportMode;
+use crate::cart::{CustomCartItem, ImportMode};
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin, validate_radius_km};
 use crate::model::{
-    CatalogCapability, ManualPrice, ProviderReport, StoreSource, parse_rubles_to_kopecks,
-    sanitize_text,
+    CatalogCapability, ManualPrice, ProductCategory, ProviderReport, StoreSource,
+    parse_rubles_to_kopecks, sanitize_text,
 };
 use crate::providers::{
     OfferQuery, OfferSort, aggregate_offers, build_http_client, discover_nearby_stores, local_feed,
@@ -28,7 +28,7 @@ use crate::web::render::{ViewContext, render_page};
 const MAX_POST_BODY_BYTES: u64 = 131_072;
 const DEFAULT_SPB_LAT: f64 = 59.847_993_4;
 const DEFAULT_SPB_LON: f64 = 30.261_357_2;
-const CSP_HEADER: &str = "default-src 'self'; img-src 'self' https: data:; style-src 'unsafe-inline'; script-src 'none'; form-action 'self'; frame-ancestors 'self'";
+const CSP_HEADER: &str = "default-src 'self'; img-src 'self' https: data:; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; frame-ancestors 'self'";
 
 #[derive(Debug, Default)]
 struct UiSession {
@@ -38,6 +38,7 @@ struct UiSession {
     reports: Vec<ProviderReport>,
     inspected_hash: Option<String>,
     selected_search_store: String,
+    selected_search_category: String,
     selected_sort: String,
 }
 
@@ -106,6 +107,11 @@ fn handle_request(
         return;
     }
 
+    if method == Method::Get && path == "/app.js" {
+        serve_app_js(request);
+        return;
+    }
+
     if method == Method::Get && path == "/api/state" {
         serve_api_state(request, state_path);
         return;
@@ -121,6 +127,7 @@ fn handle_request(
             respond_text(request, 403, "Forbidden: non-local origin");
             return;
         }
+        let is_partial = has_partial_header(&request);
         let body = match read_bounded_body(&mut request) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -130,7 +137,7 @@ fn handle_request(
             }
         };
         let form = parse_form_pairs(&body);
-        let redirect_to = dispatch_post(path, &form, state_path, session);
+        let redirect_to = dispatch_post(path, &form, state_path, session, is_partial);
         respond_redirect(request, &redirect_to);
         return;
     }
@@ -174,7 +181,22 @@ fn serve_index(
         .get("store")
         .cloned()
         .unwrap_or_else(|| session.selected_search_store.clone());
+    let category_filter = query
+        .get("category")
+        .and_then(|raw| ProductCategory::parse_slug(raw))
+        .map_or_else(
+            || session.selected_search_category.clone(),
+            |cat| cat.slug().to_owned(),
+        );
     let offer_store_filter = query.get("offer_store").cloned().unwrap_or_default();
+    let offer_category_filter = query
+        .get("offer_category")
+        .and_then(|raw| ProductCategory::parse_slug(raw))
+        .map_or_else(String::new, |cat| cat.slug().to_owned());
+    let cart_category_filter = query
+        .get("cart_category")
+        .and_then(|raw| ProductCategory::parse_slug(raw))
+        .map_or_else(String::new, |cat| cat.slug().to_owned());
     let selected_sort = if session.selected_sort.is_empty() {
         "price".to_owned()
     } else {
@@ -187,7 +209,10 @@ fn serve_index(
         error: session.error.take().or(inspect_err),
         reports: std::mem::take(&mut session.reports),
         store_filter,
+        category_filter,
         offer_store_filter,
+        offer_category_filter,
+        cart_category_filter,
         selected_sort,
         brand_filter: query.get("brand").cloned().unwrap_or_default(),
         catalog_only: query.get("catalog_only").is_some_and(|v| v == "1"),
@@ -198,6 +223,18 @@ fn serve_index(
 
     let html = render_page(&state, &ctx);
     respond_html(request, 200, html);
+}
+
+fn serve_app_js(request: Request) {
+    let mut response = Response::from_string(APP_JS).with_status_code(StatusCode(200));
+    add_header(
+        &mut response,
+        "Content-Type",
+        "application/javascript; charset=utf-8",
+    );
+    add_header(&mut response, "Cache-Control", "no-store");
+    add_header(&mut response, "X-Content-Type-Options", "nosniff");
+    let _res = request.respond(response);
 }
 
 fn serve_map_overlay(request: Request, state_path: &Path, session: &mut UiSession) {
@@ -237,6 +274,7 @@ fn dispatch_post(
     form: &HashMap<String, String>,
     state_path: &Path,
     session: &mut UiSession,
+    is_partial: bool,
 ) -> String {
     let outcome = match path {
         "/location/set" => post_location_set(form, state_path, session),
@@ -275,23 +313,58 @@ fn dispatch_post(
         }
     }
 
-    build_safe_redirect(form)
+    build_safe_redirect(path, form, is_partial)
 }
 
-fn build_safe_redirect(form: &HashMap<String, String>) -> String {
-    let Some(raw) = form.get("return_offer_store") else {
-        return "/".to_owned();
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == ':' || ch == '-' || ch == '_')
-    {
-        return "/".to_owned();
+fn build_safe_redirect(path: &str, form: &HashMap<String, String>, is_partial: bool) -> String {
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    if let Some(raw_store) = form.get("return_offer_store") {
+        let trimmed = raw_store.trim();
+        if !trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == ':' || ch == '-' || ch == '_')
+        {
+            pairs.push(("offer_store", trimmed.to_owned()));
+        }
     }
-    let encoded: String = form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
-    format!("/?offer_store={encoded}")
+    if let Some(cat) = form
+        .get("return_offer_category")
+        .and_then(|raw| ProductCategory::parse_slug(raw))
+    {
+        pairs.push(("offer_category", cat.slug().to_owned()));
+    }
+    if let Some(cat) = form
+        .get("return_cart_category")
+        .and_then(|raw| ProductCategory::parse_slug(raw))
+    {
+        pairs.push(("cart_category", cat.slug().to_owned()));
+    }
+
+    let mut url = if pairs.is_empty() {
+        "/".to_owned()
+    } else {
+        let mut serializer = form_urlencoded::Serializer::new(String::new());
+        for (key, val) in &pairs {
+            let _ = serializer.append_pair(key, val);
+        }
+        format!("/?{}", serializer.finish())
+    };
+
+    if !is_partial {
+        let anchor = if path.starts_with("/products/") || path == "/cart/add" {
+            "#products"
+        } else if path.starts_with("/cart/") {
+            "#cart"
+        } else if path.starts_with("/stores/") || path.starts_with("/price/") {
+            "#stores"
+        } else {
+            ""
+        };
+        url.push_str(anchor);
+    }
+
+    url
 }
 
 fn post_location_set(
@@ -461,6 +534,7 @@ fn post_location_clear(state_path: &Path, session: &mut UiSession) -> Result<Str
     state.save(state_path)?;
     session.camera = Some(default_camera_for_state(&state));
     session.selected_search_store.clear();
+    session.selected_search_category.clear();
     Ok("Метка и кеш магазинов сброшены".to_owned())
 }
 
@@ -522,6 +596,7 @@ fn post_stores_clear(state_path: &Path, session: &mut UiSession) -> Result<Strin
     state.last_offers.clear();
     state.save(state_path)?;
     session.selected_search_store.clear();
+    session.selected_search_category.clear();
     Ok(format!("Очищено магазинов: {count}"))
 }
 
@@ -530,12 +605,25 @@ fn post_products_search(
     state_path: &Path,
     session: &mut UiSession,
 ) -> Result<String> {
-    let query_text = sanitize_text(&required_field(form, "query")?);
-    if query_text.is_empty() {
-        return Err(ZemealError::InvalidInput(
-            "поисковый запрос не должен быть пустым".to_owned(),
-        ));
-    }
+    let raw_query = form
+        .get("query")
+        .map(|val| sanitize_text(val))
+        .unwrap_or_default();
+    let category_filter = form
+        .get("category")
+        .and_then(|raw| ProductCategory::parse_slug(raw));
+    let query_text = if raw_query.is_empty() {
+        match category_filter {
+            Some(cat) if !cat.default_query().is_empty() => cat.default_query().to_owned(),
+            _ => {
+                return Err(ZemealError::InvalidInput(
+                    "введите название товара или выберите категорию".to_owned(),
+                ));
+            }
+        }
+    } else {
+        raw_query
+    };
     let sort_raw = form.get("sort").map_or("price", String::as_str);
     let sort = match sort_raw {
         "distance" => OfferSort::Distance,
@@ -560,11 +648,17 @@ fn post_products_search(
     let valid_store_filter =
         store_filter.filter(|target| state.stores.iter().any(|store| store.id == *target));
     session.selected_search_store = valid_store_filter.clone().unwrap_or_default();
+    if let Some(cat) = category_filter {
+        cat.slug().clone_into(&mut session.selected_search_category);
+    } else {
+        session.selected_search_category.clear();
+    }
     sort_raw.clone_into(&mut session.selected_sort);
 
     let query = OfferQuery {
         text: &query_text,
         store_filter: valid_store_filter.as_deref(),
+        category_filter,
         sort,
     };
     let (offers, reports) = aggregate_offers(
@@ -615,6 +709,9 @@ fn post_cart_add_custom(form: &HashMap<String, String>, state_path: &Path) -> Re
         .get("note")
         .map(|val| sanitize_text(val))
         .filter(|val| !val.is_empty());
+    let category = form
+        .get("category")
+        .and_then(|raw| ProductCategory::parse_slug(raw));
 
     let price_kopecks = parse_rubles_to_kopecks(&price_raw)?;
     let mut state = AppState::load(state_path)?;
@@ -624,9 +721,17 @@ fn post_cart_add_custom(form: &HashMap<String, String>, state_path: &Path) -> Re
         .find(|s| s.id == store_id)
         .cloned()
         .ok_or(ZemealError::StoreNotFound(store_id))?;
-    let _id = state
-        .cart
-        .add_custom(&store, &name, price_kopecks, qty, None, note)?;
+    let _id = state.cart.add_custom(
+        &store,
+        CustomCartItem {
+            product_name: &name,
+            price_kopecks,
+            quantity: qty,
+            unit: None,
+            note,
+            category,
+        },
+    )?;
     state.save(state_path)?;
     Ok(format!("Заметка добавлена в корзину: {name}"))
 }
@@ -780,6 +885,13 @@ fn update_store_capabilities(state: &mut AppState) {
     }
 }
 
+fn has_partial_header(request: &Request) -> bool {
+    request
+        .headers()
+        .iter()
+        .any(|header| header.field.equiv("X-Zemeal-Partial"))
+}
+
 fn is_loopback_origin(request: &Request) -> bool {
     for header in request.headers() {
         if header.field.equiv("Origin") {
@@ -873,3 +985,90 @@ fn add_header<R: Read>(response: &mut Response<R>, name: &str, value: &str) {
         response.add_header(header);
     }
 }
+
+const APP_JS: &str = r"(() => {
+  const swapFrom = async (url, init, scope) => {
+    const sx = window.scrollX;
+    const sy = window.scrollY;
+    const resp = await fetch(url, init);
+    if (!resp.ok) {
+      window.location.assign(url);
+      return;
+    }
+    const html = await resp.text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    if (scope === 'all') {
+      const nextMap = doc.getElementById('map-hero');
+      const curMap = document.getElementById('map-hero');
+      if (nextMap && curMap) curMap.replaceWith(document.importNode(nextMap, true));
+    } else {
+      const nextHud = doc.getElementById('map-hud');
+      const curHud = document.getElementById('map-hud');
+      if (nextHud && curHud) curHud.replaceWith(document.importNode(nextHud, true));
+    }
+    const nextWs = doc.getElementById('workspace');
+    const curWs = document.getElementById('workspace');
+    if (nextWs && curWs) curWs.replaceWith(document.importNode(nextWs, true));
+    if (resp.url) {
+      window.history.replaceState(null, '', resp.url);
+    }
+    window.scrollTo(sx, sy);
+    requestAnimationFrame(() => window.scrollTo(sx, sy));
+  };
+
+  document.addEventListener('click', (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest('a[data-partial]');
+    if (!link) return;
+    const href = link.getAttribute('href');
+    if (!href) return;
+    event.preventDefault();
+    const scope = link.dataset.partial || 'workspace';
+    swapFrom(href, { method: 'GET', headers: { 'X-Zemeal-Partial': '1' } }, scope).catch(() => {
+      window.location.assign(href);
+    });
+  });
+
+  document.addEventListener('submit', (event) => {
+    const form = event.target.closest('form[data-partial]');
+    if (!form) return;
+    event.preventDefault();
+    const scope = form.dataset.partial || 'workspace';
+    const action = form.getAttribute('action') || '/';
+    const method = (form.getAttribute('method') || 'get').toUpperCase();
+    const fd = new FormData(form);
+    const submitter = event.submitter;
+    if (submitter && submitter.name) {
+      fd.append(submitter.name, submitter.value || '');
+    }
+    form.setAttribute('aria-busy', 'true');
+    if (submitter) submitter.disabled = true;
+    const params = new URLSearchParams();
+    for (const [k, v] of fd.entries()) {
+      if (typeof v === 'string') params.append(k, v);
+    }
+    let reqUrl = action;
+    let init;
+    if (method === 'GET') {
+      const target = new URL(action, window.location.origin);
+      target.search = params.toString();
+      reqUrl = target.pathname + target.search;
+      init = { method: 'GET', headers: { 'X-Zemeal-Partial': '1' } };
+    } else {
+      init = {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'X-Zemeal-Partial': '1',
+        },
+        body: params.toString(),
+      };
+    }
+    swapFrom(reqUrl, init, scope).catch(() => {
+      form.removeAttribute('aria-busy');
+      if (submitter) submitter.disabled = false;
+      form.submit();
+    });
+  });
+})();
+";

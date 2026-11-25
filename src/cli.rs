@@ -5,12 +5,12 @@ use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
-use crate::cart::{CartSummary, ImportMode};
+use crate::cart::{CartSummary, CustomCartItem, ImportMode};
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin, validate_radius_km};
 use crate::model::{
-    CatalogCapability, ManualPrice, ProductOffer, ProviderReport, Store, StoreComparisonRow,
-    StoreSource, format_kopecks, parse_rubles_to_kopecks, sanitize_text,
+    CatalogCapability, ManualPrice, ProductCategory, ProductOffer, ProviderReport, Store,
+    StoreComparisonRow, StoreSource, format_kopecks, parse_rubles_to_kopecks, sanitize_text,
 };
 use crate::providers::{
     OfferQuery, OfferSort, aggregate_offers, build_http_client, compare_offers_by_store,
@@ -186,11 +186,14 @@ pub enum ProductsAction {
 
 #[derive(Debug, Args)]
 pub struct ProductsSearchArgs {
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     pub query: String,
 
     #[arg(long)]
     pub store: Option<String>,
+
+    #[arg(long)]
+    pub category: Option<String>,
 
     #[arg(long, value_enum, default_value_t = SortArg::Price)]
     pub sort: SortArg,
@@ -239,7 +242,10 @@ pub enum CartAction {
     },
     Clear,
     Undo,
-    Show,
+    Show {
+        #[arg(long)]
+        category: Option<String>,
+    },
     ExportHash,
     InspectHash {
         hash: String,
@@ -274,6 +280,9 @@ pub struct CartAddCustomArgs {
 
     #[arg(long)]
     pub note: Option<String>,
+
+    #[arg(long)]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -503,9 +512,12 @@ fn handle_products(
 
     match action {
         ProductsAction::Search(args) => {
+            let category_filter = parse_optional_category(args.category.as_deref())?;
+            let search_text = resolve_search_text(&args.query, category_filter)?;
             let query = OfferQuery {
-                text: &args.query,
+                text: &search_text,
                 store_filter: args.store.as_deref(),
+                category_filter,
                 sort: OfferSort::from(args.sort),
             };
             let (offers, reports) = aggregate_offers(
@@ -516,14 +528,14 @@ fn handle_products(
                 &state.manual_prices,
                 query,
             );
-            state.last_query = Some(args.query.clone());
+            state.last_query = Some(search_text.clone());
             state.last_offers = offers;
             state.save(state_path)?;
 
             let shown: Vec<ProductOffer> =
                 state.last_offers.iter().take(args.limit).cloned().collect();
             emit_products_search(
-                &args.query,
+                &search_text,
                 state.last_offers.len(),
                 &shown,
                 &reports,
@@ -534,6 +546,7 @@ fn handle_products(
             let query = OfferQuery {
                 text: &args.query,
                 store_filter: None,
+                category_filter: None,
                 sort: OfferSort::Price,
             };
             let (offers, reports) = aggregate_offers(
@@ -584,13 +597,17 @@ fn handle_cart(
                 .cloned()
                 .ok_or(ZemealError::StoreNotFound(args.store))?;
             let price_kopecks = parse_rubles_to_kopecks(&args.price)?;
+            let category = parse_optional_category(args.category.as_deref())?;
             let item_id = state.cart.add_custom(
                 &store,
-                &args.name,
-                price_kopecks,
-                args.qty,
-                args.unit,
-                args.note,
+                CustomCartItem {
+                    product_name: &args.name,
+                    price_kopecks,
+                    quantity: args.qty,
+                    unit: args.unit,
+                    note: args.note,
+                    category,
+                },
             )?;
             state.save(state_path)?;
             emit_action(
@@ -639,9 +656,12 @@ fn handle_cart(
         CartAction::Undo => {
             state.cart.undo()?;
             state.save(state_path)?;
-            emit_cart_summary(&state.cart.summarize(), format)
+            emit_cart_summary(&state.cart.summarize(), None, format)
         }
-        CartAction::Show => emit_cart_summary(&state.cart.summarize(), format),
+        CartAction::Show { category } => {
+            let parsed_cat = parse_optional_category(category.as_deref())?;
+            emit_cart_summary(&state.cart.summarize(), parsed_cat, format)
+        }
         CartAction::ExportHash => handle_cart_export(state, format),
         CartAction::InspectHash { hash } => {
             let decoded = decode_cart(&hash)?;
@@ -1012,7 +1032,35 @@ fn emit_products_compare(
     }
 }
 
-fn emit_cart_summary(summary: &CartSummary, format: OutputFormat) -> Result<()> {
+fn parse_optional_category(raw: Option<&str>) -> Result<Option<ProductCategory>> {
+    let Some(text) = raw.map(str::trim).filter(|val| !val.is_empty()) else {
+        return Ok(None);
+    };
+    ProductCategory::parse_slug(text)
+        .map(Some)
+        .ok_or_else(|| ZemealError::InvalidInput(format!("unknown category `{text}`")))
+}
+
+fn resolve_search_text(raw_query: &str, category: Option<ProductCategory>) -> Result<String> {
+    let cleaned = sanitize_text(raw_query);
+    if !cleaned.is_empty() {
+        return Ok(cleaned);
+    }
+    if let Some(cat) = category
+        && !cat.default_query().is_empty()
+    {
+        return Ok(cat.default_query().to_owned());
+    }
+    Err(ZemealError::InvalidInput(
+        "search query or category is required".to_owned(),
+    ))
+}
+
+fn emit_cart_summary(
+    summary: &CartSummary,
+    category_filter: Option<ProductCategory>,
+    format: OutputFormat,
+) -> Result<()> {
     match format {
         OutputFormat::Json => write_json(summary),
         OutputFormat::Text => {
@@ -1027,47 +1075,38 @@ fn emit_cart_summary(summary: &CartSummary, format: OutputFormat) -> Result<()> 
             }
             writeln!(
                 out,
-                "Cart notes: {} items across {} stores (checked: {}/{})",
-                summary.item_count, summary.store_count, summary.checked_count, summary.item_count
+                "Cart notes: {} items (checked: {}/{})",
+                summary.item_count, summary.checked_count, summary.item_count
             )?;
-            for group in &summary.groups {
-                let dist = group
-                    .store_distance_km
-                    .map_or_else(String::new, |km| format!(" ({km:.2} km)"));
+            for item in summary
+                .groups
+                .iter()
+                .flat_map(|group| group.items.iter())
+                .filter(|item| category_filter.is_none_or(|cat| item.effective_category() == cat))
+            {
+                let check = if item.checked { "x" } else { " " };
+                let note = item
+                    .note
+                    .as_deref()
+                    .map_or_else(String::new, |text| format!(" | note: {text}"));
                 writeln!(
                     out,
-                    "\n  Store: {} [{}] — {}{}",
-                    group.store_name, group.store_id, group.store_address, dist
-                )?;
-                for item in &group.items {
-                    let check = if item.checked { "x" } else { " " };
-                    let note = item
-                        .note
-                        .as_deref()
-                        .map_or_else(String::new, |text| format!(" | note: {text}"));
-                    writeln!(
-                        out,
-                        "    [{check}] {:<4} {} x {} = {} — {}{}",
-                        item.id,
-                        item.quantity,
-                        format_kopecks(item.price_kopecks),
-                        format_kopecks(item.line_total_kopecks()),
-                        item.product_name,
-                        note
-                    )?;
-                }
-                writeln!(
-                    out,
-                    "    Subtotal: {}",
-                    format_kopecks(group.subtotal_kopecks)
+                    "  [{check}] {:<4} {} x {} = {} — {} [{} | {}]{}",
+                    item.id,
+                    item.quantity,
+                    format_kopecks(item.price_kopecks),
+                    format_kopecks(item.line_total_kopecks()),
+                    item.product_name,
+                    item.store_name,
+                    item.effective_category().label(),
+                    note
                 )?;
             }
             writeln!(
                 out,
-                "\nTotal: {} | Remaining: {} | Discount savings: {} | Undo steps: {}",
+                "\nTotal: {} | Remaining: {} | Undo steps: {}",
                 format_kopecks(summary.total_kopecks),
                 format_kopecks(summary.remaining_kopecks),
-                format_kopecks(summary.total_savings_kopecks),
                 summary.undo_available
             )?;
             Ok(())

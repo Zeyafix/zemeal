@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{
-    CatalogCapability, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_https_url,
-    sanitize_text,
+    CatalogCapability, ProductCategory, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks,
+    sanitize_https_url, sanitize_text,
 };
 use crate::providers::nominatim;
 
@@ -326,6 +326,7 @@ fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> V
         if name.is_empty() {
             continue;
         }
+        let category = ProductCategory::classify_name(&name);
         offers.push(ProductOffer {
             offer_id: String::new(),
             store_id: store.id.clone(),
@@ -346,6 +347,7 @@ fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> V
             stock: item.stock,
             url: item.url,
             image_url: item.image.as_deref().and_then(sanitize_https_url),
+            category: Some(category),
             source: format!("lenta-mcp:{channel}"),
         });
     }

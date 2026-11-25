@@ -9,8 +9,8 @@ use zemeal::cart::{Cart, ImportMode};
 use zemeal::error::{Result, ZemealError};
 use zemeal::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin, haversine_distance_km};
 use zemeal::model::{
-    CatalogCapability, LocalFeed, LocalFeedOffer, ManualPrice, ProductOffer, Store, StoreSource,
-    format_kopecks, parse_rubles_to_kopecks,
+    CatalogCapability, LocalFeed, LocalFeedOffer, ManualPrice, ProductCategory, ProductOffer,
+    Store, StoreSource, format_kopecks, parse_rubles_to_kopecks,
 };
 use zemeal::providers::{
     OfferSort, compare_offers_by_store, finalize_offers, lenta_mcp, local_feed,
@@ -114,6 +114,7 @@ fn multi_store_aggregation_and_cheapest_comparison() {
                 price_rub: 89.99,
                 regular_price_rub: Some(104.99),
                 image_url: None,
+                category: None,
             },
             LocalFeedOffer {
                 store_id: None,
@@ -125,6 +126,7 @@ fn multi_store_aggregation_and_cheapest_comparison() {
                 price_rub: 79.90,
                 regular_price_rub: Some(99.90),
                 image_url: None,
+                category: None,
             },
         ],
     };
@@ -186,6 +188,7 @@ fn cart_reversibility_and_share_hash_roundtrip() -> Result<()> {
         image_url: Some(
             "https://cdn.api.lenta.com/resample/webp/500x500/photo/728652.webp".to_owned(),
         ),
+        category: None,
         source: "lenta-mcp:locc".to_owned(),
     };
     let offer_magnit = ProductOffer {
@@ -204,6 +207,7 @@ fn cart_reversibility_and_share_hash_roundtrip() -> Result<()> {
         stock: None,
         url: None,
         image_url: None,
+        category: None,
         source: "feed:spb-local".to_owned(),
     };
 
@@ -269,6 +273,7 @@ fn share_hash_rejects_tampering_and_zip_bombs() -> Result<()> {
         stock: None,
         url: None,
         image_url: None,
+        category: None,
         source: "lenta-mcp:locc".to_owned(),
     };
     let _id = cart.add_offer(&offer, 1, None)?;
@@ -335,16 +340,39 @@ fn web_map_center_click_preserves_coordinates_and_html_escapes_scripts() -> Resu
 }
 
 #[test]
-fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> {
-    let pin = sample_test_pin()?;
-    let camera = MapCamera::for_pin(&pin);
-    let mut state = AppState {
-        location: Some(pin),
-        stores: sample_stores(),
-        last_query: Some("молоко".to_owned()),
-        ..AppState::default()
-    };
-    state.last_offers = vec![
+fn product_category_classification_handles_ambiguous_names() {
+    assert_eq!(
+        ProductCategory::classify_name("Напиток овсяный NEMOLOKO Шоколадный, 200мл"),
+        ProductCategory::Drinks
+    );
+    assert_eq!(
+        ProductCategory::classify_name("Каша овсяная ЛЕНТА LIFE Молочная с малиной"),
+        ProductCategory::Grocery
+    );
+    assert_eq!(
+        ProductCategory::classify_name("Яйцо куриное С1 10шт"),
+        ProductCategory::Dairy
+    );
+    assert_eq!(
+        ProductCategory::classify_name("Филе грудки куриное охлажденное"),
+        ProductCategory::Meat
+    );
+    assert_eq!(
+        ProductCategory::classify_name("Масло подсолнечное рафинированное"),
+        ProductCategory::Grocery
+    );
+    assert_eq!(
+        ProductCategory::classify_name("Масло сливочное 82,5%"),
+        ProductCategory::Dairy
+    );
+    assert_eq!(
+        ProductCategory::classify_name("Вафельные рулетики со вкусом сгущенного молока"),
+        ProductCategory::Sweets
+    );
+}
+
+fn sample_web_offers() -> Vec<ProductOffer> {
+    vec![
         ProductOffer {
             offer_id: "o1".to_owned(),
             store_id: "lenta:2337".to_owned(),
@@ -356,11 +384,12 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
             unit: None,
             barcode: None,
             price_kopecks: 8399,
-            regular_price_kopecks: None,
-            discount_percent: None,
+            regular_price_kopecks: Some(11099),
+            discount_percent: Some(24),
             stock: None,
             url: None,
             image_url: Some("https://cdn.api.lenta.com/sample-milk.webp".to_owned()),
+            category: None,
             source: "lenta-mcp:locc".to_owned(),
         },
         ProductOffer {
@@ -370,7 +399,7 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
             store_address: "бульвар Новаторов, 38".to_owned(),
             store_distance_km: 0.291,
             product_id: "magnit:1".to_owned(),
-            name: "Молоко Магнит 3,2%".to_owned(),
+            name: "Напиток овсяный NEMOLOKO Шоколадный".to_owned(),
             unit: None,
             barcode: None,
             price_kopecks: 7990,
@@ -379,9 +408,27 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
             stock: None,
             url: None,
             image_url: Some("javascript:alert(1)".to_owned()),
+            category: None,
             source: "feed:local".to_owned(),
         },
-    ];
+    ]
+}
+
+#[test]
+fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> {
+    let pin = sample_test_pin()?;
+    let camera = MapCamera::for_pin(&pin);
+    let offers = sample_web_offers();
+    let mut state = AppState {
+        location: Some(pin),
+        stores: sample_stores(),
+        last_query: Some("молоко".to_owned()),
+        ..AppState::default()
+    };
+    for offer in &offers {
+        let _id = state.cart.add_offer(offer, 1, None)?;
+    }
+    state.last_offers = offers;
 
     let all_ctx = ViewContext {
         camera,
@@ -389,7 +436,10 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         error: None,
         reports: Vec::new(),
         store_filter: String::new(),
+        category_filter: String::new(),
         offer_store_filter: String::new(),
+        offer_category_filter: String::new(),
+        cart_category_filter: String::new(),
         selected_sort: "price".to_owned(),
         brand_filter: String::new(),
         catalog_only: false,
@@ -398,13 +448,18 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         origin_url: "http://127.0.0.1:8080".to_owned(),
     };
     let html_all = render_page(&state, &all_ctx);
+    assert!(html_all.contains("<script src=\"/app.js\" defer></script>"));
+    assert!(html_all.contains("data-partial=\"workspace\""));
+    assert!(html_all.contains("<select class=\"w-cat\" name=\"category\""));
     assert!(html_all.contains("<select class=\"w-store\" name=\"store\""));
-    assert!(html_all.contains("/?offer_store=lenta%3A2337"));
+    assert!(html_all.contains("offer_store=lenta%3A2337"));
+    assert!(html_all.contains("offer_category=dairy"));
+    assert!(html_all.contains("cart_category=drinks"));
+    assert!(!html_all.contains("Экономия"));
+    assert!(!html_all.contains("store-group"));
     assert!(html_all.contains("https://cdn.api.lenta.com/sample-milk.webp"));
     assert!(!html_all.contains("javascript:alert(1)"));
     assert!(html_all.contains("prod-thumb-empty"));
-    assert!(html_all.contains("Молоко Лента 2,5%"));
-    assert!(html_all.contains("Молоко Магнит 3,2%"));
 
     let all_table_slice = html_all
         .find("<table class=\"data-table\">")
@@ -416,15 +471,27 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
 
     let filtered_ctx = ViewContext {
         offer_store_filter: "lenta:2337".to_owned(),
+        offer_category_filter: "dairy".to_owned(),
+        cart_category_filter: "drinks".to_owned(),
         ..all_ctx
     };
     let html_filtered = render_page(&state, &filtered_ctx);
-    assert!(html_filtered.contains("Молоко Лента 2,5%"));
-    assert!(html_filtered.contains("value=\"lenta:2337\""));
-    let table_start = html_filtered.find("<table class=\"data-table\">");
-    let table_slice = table_start
+    let table_slice = html_filtered
+        .find("<table class=\"data-table\">")
+        .and_then(|start| {
+            let tail = html_filtered.get(start..)?;
+            let end = tail.find("</table>")?;
+            tail.get(..end)
+        })
+        .unwrap_or("");
+    assert!(table_slice.contains("Молоко Лента 2,5%"));
+    assert!(!table_slice.contains("Напиток овсяный NEMOLOKO"));
+
+    let cart_slice = html_filtered
+        .find("<div id=\"cart\"")
         .and_then(|idx| html_filtered.get(idx..))
         .unwrap_or("");
-    assert!(!table_slice.contains("Молоко Магнит 3,2%"));
+    assert!(cart_slice.contains("Напиток овсяный NEMOLOKO"));
+    assert!(!cart_slice.contains("Молоко Лента 2,5%"));
     Ok(())
 }

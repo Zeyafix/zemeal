@@ -13,8 +13,8 @@ use reqwest::blocking::Client;
 use crate::error::{Result, ZemealError};
 use crate::geo::LocationPin;
 use crate::model::{
-    CatalogCapability, LocalFeed, ManualPrice, ProductOffer, ProviderReport, Store,
-    StoreComparisonRow, StoreSource,
+    CatalogCapability, LocalFeed, ManualPrice, ProductCategory, ProductOffer, ProviderReport,
+    Store, StoreComparisonRow, StoreSource,
 };
 
 const USER_AGENT: &str = "zemeal-prototype/0.1 (https://github.com/Zeyafix/zemeal)";
@@ -31,6 +31,7 @@ pub enum OfferSort {
 pub struct OfferQuery<'a> {
     pub text: &'a str,
     pub store_filter: Option<&'a str>,
+    pub category_filter: Option<ProductCategory>,
     pub sort: OfferSort,
 }
 
@@ -258,6 +259,10 @@ pub fn aggregate_offers(
         offers_found: local_count,
         warning: None,
     });
+
+    if let Some(target_cat) = query.category_filter {
+        offers.retain(|offer| offer.effective_category() == target_cat);
+    }
 
     finalize_offers(&mut offers, query.sort);
     (offers, reports)

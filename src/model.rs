@@ -61,6 +61,435 @@ pub struct Store {
     pub capability: CatalogCapability,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProductCategory {
+    Dairy,
+    Bakery,
+    Produce,
+    Meat,
+    Grocery,
+    Drinks,
+    Sweets,
+    Household,
+    Other,
+}
+
+impl ProductCategory {
+    pub const ALL: [Self; 9] = [
+        Self::Dairy,
+        Self::Bakery,
+        Self::Produce,
+        Self::Meat,
+        Self::Grocery,
+        Self::Drinks,
+        Self::Sweets,
+        Self::Household,
+        Self::Other,
+    ];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Dairy => "dairy",
+            Self::Bakery => "bakery",
+            Self::Produce => "produce",
+            Self::Meat => "meat",
+            Self::Grocery => "grocery",
+            Self::Drinks => "drinks",
+            Self::Sweets => "sweets",
+            Self::Household => "household",
+            Self::Other => "other",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dairy => "Молочка и яйца",
+            Self::Bakery => "Хлеб и выпечка",
+            Self::Produce => "Овощи и фрукты",
+            Self::Meat => "Мясо и рыба",
+            Self::Grocery => "Бакалея",
+            Self::Drinks => "Напитки",
+            Self::Sweets => "Сладости",
+            Self::Household => "Быт и гигиена",
+            Self::Other => "Другое",
+        }
+    }
+
+    #[must_use]
+    pub const fn default_query(self) -> &'static str {
+        match self {
+            Self::Dairy => "молоко",
+            Self::Bakery => "хлеб",
+            Self::Produce => "овощи",
+            Self::Meat => "курица",
+            Self::Grocery => "крупа",
+            Self::Drinks => "вода",
+            Self::Sweets => "шоколад",
+            Self::Household => "мыло",
+            Self::Other => "",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_slug(raw: &str) -> Option<Self> {
+        let needle = raw.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        Self::ALL
+            .into_iter()
+            .find(|cat| cat.slug() == needle || cat.label().to_lowercase() == needle)
+    }
+
+    #[must_use]
+    pub fn classify_name(name: &str) -> Self {
+        let normalized = normalize_for_category(name);
+        if contains_any(&normalized, DRINKS_KEYWORDS) {
+            return Self::Drinks;
+        }
+        if contains_any(&normalized, HOUSEHOLD_KEYWORDS) {
+            return Self::Household;
+        }
+        if contains_any(&normalized, SWEETS_KEYWORDS) {
+            return Self::Sweets;
+        }
+        if contains_any(&normalized, BAKERY_KEYWORDS) {
+            return Self::Bakery;
+        }
+        if contains_any(&normalized, GROCERY_KEYWORDS) {
+            return Self::Grocery;
+        }
+        if contains_any(&normalized, EGGS_KEYWORDS) {
+            return Self::Dairy;
+        }
+        if contains_any(&normalized, MEAT_KEYWORDS) {
+            return Self::Meat;
+        }
+        if contains_any(&normalized, DAIRY_KEYWORDS) {
+            return Self::Dairy;
+        }
+        if contains_any(&normalized, PRODUCE_KEYWORDS) {
+            return Self::Produce;
+        }
+        Self::Other
+    }
+}
+
+const DRINKS_KEYWORDS: &[&str] = &[
+    "напиток",
+    "nemoloko",
+    "вода",
+    " сок ",
+    "нектар",
+    "морс",
+    "компот",
+    "лимонад",
+    "газиров",
+    "кола",
+    "тоник",
+    "квас",
+    "энергетик",
+    " чай ",
+    "кофе",
+    "какао",
+    "цикор",
+    "смузи",
+    "пиво",
+    " вино ",
+    "шампанск",
+    "сидр",
+    "водк",
+    "виски",
+    "коньяк",
+];
+
+const HOUSEHOLD_KEYWORDS: &[&str] = &[
+    "мыло",
+    "шампун",
+    "гель для",
+    "зубн",
+    "щетк",
+    "щётк",
+    "дезодорант",
+    " крем ",
+    "салфетк",
+    "туалетн",
+    "бумаг",
+    "полотенц",
+    "порошок",
+    "стира",
+    "моющ",
+    "чистящ",
+    "губк",
+    "пакет",
+    "фольг",
+    "пергамент",
+    "батарейк",
+    "корм для",
+    "наполнител",
+];
+
+const SWEETS_KEYWORDS: &[&str] = &[
+    "вафел",
+    "рулетик",
+    "печенье",
+    "печенья",
+    "пряник",
+    "шоколад",
+    "конфет",
+    "мармелад",
+    "зефир",
+    "пастил",
+    "халва",
+    "батончик",
+    "карамел",
+    "леденц",
+    "ирис",
+    "драже",
+    "морожено",
+    "чипс",
+    "сухарик",
+    "попкорн",
+    "крекер",
+    "снек",
+    "паста шоколад",
+];
+
+const BAKERY_KEYWORDS: &[&str] = &[
+    "хлеб",
+    "батон",
+    "булка",
+    "булочк",
+    "лаваш",
+    "багет",
+    "тост",
+    "сухар",
+    "сушк",
+    "баранк",
+    "лепешк",
+    "лепёшк",
+    "круассан",
+    "донат",
+    "пончик",
+    "кекс",
+    "пирог",
+    "слойк",
+    "корж",
+    "пирожн",
+    "торт",
+    "блин",
+    "оладь",
+    "выпечк",
+];
+
+const GROCERY_KEYWORDS: &[&str] = &[
+    "каша",
+    "хлопь",
+    "мюсли",
+    "гранол",
+    "круп",
+    "гречк",
+    "гречнев",
+    " рис ",
+    "пшен",
+    "манк",
+    "булгур",
+    "кускус",
+    "перлов",
+    "макарон",
+    "спагетти",
+    "паста",
+    "лапша",
+    "мука",
+    "сахар",
+    "соль",
+    "подсолнечн",
+    "оливков",
+    "растительн",
+    "рапсов",
+    "льнян",
+    "соус",
+    "кетчуп",
+    "майонез",
+    "горчиц",
+    "уксус",
+    "специ",
+    "приправ",
+    "горошек",
+    "кукуруз",
+    "фасол",
+    "чечевиц",
+    " нут ",
+    "маслин",
+    "оливк",
+    "консерв",
+    "тушенк",
+    "шпрот",
+    " суп ",
+    "бульон",
+    " мед ",
+    " мёд ",
+    "варень",
+    "джем",
+    "орех",
+    "семечк",
+    "сухофрукт",
+    "изюм",
+    "кураг",
+    "чернослив",
+];
+
+const EGGS_KEYWORDS: &[&str] = &["яйц", "яич"];
+
+const MEAT_KEYWORDS: &[&str] = &[
+    "мяс",
+    "говядин",
+    "свинин",
+    "барани",
+    "куриц",
+    "курин",
+    "цыплен",
+    "цыплён",
+    "индейк",
+    "утк",
+    "фарш",
+    "филе",
+    "грудк",
+    "бедро",
+    "крыл",
+    "стейк",
+    "шашлык",
+    "колбас",
+    "сосиск",
+    "сардельк",
+    "ветчин",
+    "бекон",
+    "карбонад",
+    "буженин",
+    "паштет",
+    "рыб",
+    "лосос",
+    "форел",
+    "семг",
+    "сёмг",
+    "треск",
+    "минтай",
+    "сельд",
+    "скумбри",
+    "тунец",
+    "креветк",
+    "кальмар",
+    "икра",
+    "крабов",
+    "пельмен",
+    "котлет",
+    "наггетс",
+];
+
+const DAIRY_KEYWORDS: &[&str] = &[
+    "молок",
+    "молоч",
+    "кефир",
+    "творог",
+    "творож",
+    "сыр",
+    "йогурт",
+    "сметан",
+    "ряженк",
+    "сливк",
+    "сливочн",
+    "масло",
+    "маргарин",
+    "брынз",
+    "моцарелл",
+    "пармезан",
+    "чеддер",
+    "маскарпоне",
+    "рикотт",
+    "простокваш",
+    "айран",
+    "сгущен",
+    "сгущён",
+    "снежок",
+    "биолакт",
+    "ацидофил",
+];
+
+const PRODUCE_KEYWORDS: &[&str] = &[
+    "огурц",
+    "огурец",
+    "помидор",
+    "томат",
+    "картофел",
+    "морков",
+    " лук ",
+    "чеснок",
+    "капуст",
+    "перец",
+    "кабач",
+    "баклажан",
+    "свекл",
+    "свёкл",
+    "редис",
+    "салат",
+    "зелен",
+    "укроп",
+    "петрушк",
+    "кинз",
+    "яблок",
+    "банан",
+    "апельсин",
+    "мандарин",
+    "лимон",
+    "лайм",
+    "груш",
+    "виноград",
+    "киви",
+    "манго",
+    "авокадо",
+    "ягод",
+    "клубник",
+    "малин",
+    "черник",
+    "голубик",
+    "арбуз",
+    "дын",
+    "персик",
+    "нектарин",
+    "слив",
+    "гриб",
+    "шампиньон",
+    "овощ",
+    "фрукт",
+];
+
+impl fmt::Display for ProductCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+fn normalize_for_category(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push(' ');
+    for ch in input.to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+    }
+    out.push(' ');
+    out
+}
+
+fn contains_any(haystack: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|pat| haystack.contains(pat))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProductOffer {
     pub offer_id: String,
@@ -79,7 +508,17 @@ pub struct ProductOffer {
     pub url: Option<String>,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub category: Option<ProductCategory>,
     pub source: String,
+}
+
+impl ProductOffer {
+    #[must_use]
+    pub fn effective_category(&self) -> ProductCategory {
+        self.category
+            .unwrap_or_else(|| ProductCategory::classify_name(&self.name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +564,8 @@ pub struct LocalFeedOffer {
     pub regular_price_rub: Option<f64>,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub category: Option<ProductCategory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -6,7 +6,9 @@ use serde::Deserialize;
 
 use crate::error::Result;
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
-use crate::model::{ProductOffer, Store, f64_rubles_to_kopecks, sanitize_https_url, sanitize_text};
+use crate::model::{
+    ProductCategory, ProductOffer, Store, f64_rubles_to_kopecks, sanitize_https_url, sanitize_text,
+};
 
 const OPEN_PRICES_BASE: &str = "https://prices.openfoodfacts.org/api/v1";
 const MAX_LOCATIONS_TO_QUERY: usize = 10;
@@ -185,6 +187,7 @@ fn fetch_location_prices(
             .and_then(|prod| prod.image_url.as_deref())
             .and_then(sanitize_https_url);
 
+        let category = ProductCategory::classify_name(&resolved_name);
         offers.push(ProductOffer {
             offer_id: String::new(),
             store_id: store_id.clone(),
@@ -201,6 +204,7 @@ fn fetch_location_prices(
             stock: None,
             url: None,
             image_url,
+            category: Some(category),
             source: "open-prices".to_owned(),
         });
     }

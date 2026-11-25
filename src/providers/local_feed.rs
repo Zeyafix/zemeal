@@ -6,8 +6,8 @@ use serde::Deserialize;
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{
-    CatalogCapability, LocalFeed, LocalFeedOffer, LocalFeedStore, ManualPrice, ProductOffer, Store,
-    StoreSource, f64_rubles_to_kopecks, sanitize_https_url, sanitize_text,
+    CatalogCapability, LocalFeed, LocalFeedOffer, LocalFeedStore, ManualPrice, ProductCategory,
+    ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_https_url, sanitize_text,
 };
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +153,9 @@ pub fn search_feeds_and_manual(
                 }
             });
 
+            let category = raw_offer
+                .category
+                .unwrap_or_else(|| ProductCategory::classify_name(&name));
             offers.push(ProductOffer {
                 offer_id: String::new(),
                 store_id: store.id.clone(),
@@ -173,6 +176,7 @@ pub fn search_feeds_and_manual(
                 stock: None,
                 url: None,
                 image_url: raw_offer.image_url.as_deref().and_then(sanitize_https_url),
+                category: Some(category),
                 source: format!("feed:{}", feed.id),
             });
         }
@@ -185,6 +189,7 @@ pub fn search_feeds_and_manual(
         let Some(store) = stores.iter().find(|store| store.id == entry.store_id) else {
             continue;
         };
+        let category = ProductCategory::classify_name(&entry.product_name);
         offers.push(ProductOffer {
             offer_id: String::new(),
             store_id: store.id.clone(),
@@ -201,6 +206,7 @@ pub fn search_feeds_and_manual(
             stock: None,
             url: None,
             image_url: None,
+            category: Some(category),
             source: "manual-price".to_owned(),
         });
     }
