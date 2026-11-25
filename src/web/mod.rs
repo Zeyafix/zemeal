@@ -193,10 +193,6 @@ fn serve_index(
         .get("offer_category")
         .and_then(|raw| ProductCategory::parse_slug(raw))
         .map_or_else(String::new, |cat| cat.slug().to_owned());
-    let cart_category_filter = query
-        .get("cart_category")
-        .and_then(|raw| ProductCategory::parse_slug(raw))
-        .map_or_else(String::new, |cat| cat.slug().to_owned());
     let selected_sort = if session.selected_sort.is_empty() {
         "price".to_owned()
     } else {
@@ -212,7 +208,6 @@ fn serve_index(
         category_filter,
         offer_store_filter,
         offer_category_filter,
-        cart_category_filter,
         selected_sort,
         brand_filter: query.get("brand").cloned().unwrap_or_default(),
         catalog_only: query.get("catalog_only").is_some_and(|v| v == "1"),
@@ -333,12 +328,6 @@ fn build_safe_redirect(path: &str, form: &HashMap<String, String>, is_partial: b
         .and_then(|raw| ProductCategory::parse_slug(raw))
     {
         pairs.push(("offer_category", cat.slug().to_owned()));
-    }
-    if let Some(cat) = form
-        .get("return_cart_category")
-        .and_then(|raw| ProductCategory::parse_slug(raw))
-    {
-        pairs.push(("cart_category", cat.slug().to_owned()));
     }
 
     let mut url = if pairs.is_empty() {

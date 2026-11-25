@@ -115,6 +115,7 @@ fn multi_store_aggregation_and_cheapest_comparison() {
                 regular_price_rub: Some(104.99),
                 image_url: None,
                 category: None,
+                is_weight: false,
             },
             LocalFeedOffer {
                 store_id: None,
@@ -127,6 +128,7 @@ fn multi_store_aggregation_and_cheapest_comparison() {
                 regular_price_rub: Some(99.90),
                 image_url: None,
                 category: None,
+                is_weight: false,
             },
         ],
     };
@@ -189,6 +191,7 @@ fn cart_reversibility_and_share_hash_roundtrip() -> Result<()> {
             "https://cdn.api.lenta.com/resample/webp/500x500/photo/728652.webp".to_owned(),
         ),
         category: None,
+        is_weight: false,
         source: "lenta-mcp:locc".to_owned(),
     };
     let offer_magnit = ProductOffer {
@@ -208,6 +211,7 @@ fn cart_reversibility_and_share_hash_roundtrip() -> Result<()> {
         url: None,
         image_url: None,
         category: None,
+        is_weight: false,
         source: "feed:spb-local".to_owned(),
     };
 
@@ -274,6 +278,7 @@ fn share_hash_rejects_tampering_and_zip_bombs() -> Result<()> {
         url: None,
         image_url: None,
         category: None,
+        is_weight: false,
         source: "lenta-mcp:locc".to_owned(),
     };
     let _id = cart.add_offer(&offer, 1, None)?;
@@ -390,6 +395,7 @@ fn sample_web_offers() -> Vec<ProductOffer> {
             url: None,
             image_url: Some("https://cdn.api.lenta.com/sample-milk.webp".to_owned()),
             category: None,
+            is_weight: false,
             source: "lenta-mcp:locc".to_owned(),
         },
         ProductOffer {
@@ -399,19 +405,47 @@ fn sample_web_offers() -> Vec<ProductOffer> {
             store_address: "бульвар Новаторов, 38".to_owned(),
             store_distance_km: 0.291,
             product_id: "magnit:1".to_owned(),
-            name: "Напиток овсяный NEMOLOKO Шоколадный".to_owned(),
-            unit: None,
+            name: "Лук репчатый, весовой".to_owned(),
+            unit: Some("кг".to_owned()),
             barcode: None,
-            price_kopecks: 7990,
-            regular_price_kopecks: None,
-            discount_percent: None,
+            price_kopecks: 4479,
+            regular_price_kopecks: Some(4715),
+            discount_percent: Some(5),
             stock: None,
             url: None,
             image_url: Some("javascript:alert(1)".to_owned()),
             category: None,
+            is_weight: true,
             source: "feed:local".to_owned(),
         },
     ]
+}
+
+#[test]
+fn weighted_lenta_items_use_per_kg_pricing() {
+    let info = lenta_mcp::LentaWeightInfo {
+        is_weight: true,
+        weight_grams: Some(500),
+        price_per_kg: Some(44.79),
+        price_per_kg_regular: Some(47.15),
+    };
+    let (price, regular, is_weight) =
+        lenta_mcp::resolve_per_kg_pricing(22.4, Some(23.58), Some(info));
+    assert!(is_weight);
+    assert!((price - 44.79).abs() < 0.001);
+    assert!(regular.is_some_and(|val| (val - 47.15).abs() < 0.001));
+
+    let scaled_info = lenta_mcp::LentaWeightInfo {
+        is_weight: true,
+        weight_grams: Some(500),
+        price_per_kg: None,
+        price_per_kg_regular: None,
+    };
+    let (scaled_price, scaled_reg, scaled_weight) =
+        lenta_mcp::resolve_per_kg_pricing(30.0, Some(36.0), Some(scaled_info));
+    assert!(scaled_weight);
+    assert!((scaled_price - 60.0).abs() < 0.001);
+    assert!(scaled_reg.is_some_and(|val| (val - 72.0).abs() < 0.001));
 }
 
 #[test]
@@ -426,7 +460,7 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         ..AppState::default()
     };
     for offer in &offers {
-        let _id = state.cart.add_offer(offer, 1, None)?;
+        let _id = state.cart.add_offer(offer, 2, None)?;
     }
     state.last_offers = offers;
 
@@ -439,7 +473,6 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         category_filter: String::new(),
         offer_store_filter: String::new(),
         offer_category_filter: String::new(),
-        cart_category_filter: String::new(),
         selected_sort: "price".to_owned(),
         brand_filter: String::new(),
         catalog_only: false,
@@ -454,8 +487,10 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     assert!(html_all.contains("<select class=\"w-store\" name=\"store\""));
     assert!(html_all.contains("offer_store=lenta%3A2337"));
     assert!(html_all.contains("offer_category=dairy"));
-    assert!(html_all.contains("cart_category=drinks"));
+    assert!(html_all.contains("44.79 RUB/кг"));
     assert!(!html_all.contains("Экономия"));
+    assert!(!html_all.contains("Осталось"));
+    assert!(!html_all.contains("Отменить"));
     assert!(!html_all.contains("store-group"));
     assert!(html_all.contains("https://cdn.api.lenta.com/sample-milk.webp"));
     assert!(!html_all.contains("javascript:alert(1)"));
@@ -469,10 +504,37 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     let price_pos = all_table_slice.find("83.99 RUB");
     assert!(img_pos.is_some() && price_pos.is_some() && img_pos < price_pos);
 
+    let cart_slice = html_all
+        .find("<div id=\"cart\"")
+        .and_then(|start| {
+            let tail = html_all.get(start..)?;
+            let end = tail.find("<div id=\"share\"")?;
+            tail.get(..end)
+        })
+        .unwrap_or("");
+    assert!(cart_slice.contains("class=\"cat-group\""));
+    assert!(cart_slice.contains("Молочка и яйца"));
+    assert!(cart_slice.contains("Овощи и фрукты"));
+    assert!(!cart_slice.contains("cart_category="));
+    assert!(cart_slice.contains("<span class=\"cart-qty\">2 кг</span>"));
+    let minus_pos = cart_slice.find(">−</button>");
+    let qty_pos = cart_slice.find("<span class=\"cart-qty\">");
+    let plus_pos = cart_slice.find(">+</button>");
+    assert!(minus_pos < qty_pos && qty_pos < plus_pos);
+
+    let first_cart_item = cart_slice
+        .find("<li class=\"cart-item")
+        .and_then(|start| {
+            let tail = cart_slice.get(start..)?;
+            let end = tail.find("</li>")?;
+            tail.get(..end)
+        })
+        .unwrap_or("");
+    assert!(!first_cart_item.contains("class=\"tag\""));
+
     let filtered_ctx = ViewContext {
         offer_store_filter: "lenta:2337".to_owned(),
         offer_category_filter: "dairy".to_owned(),
-        cart_category_filter: "drinks".to_owned(),
         ..all_ctx
     };
     let html_filtered = render_page(&state, &filtered_ctx);
@@ -485,13 +547,6 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         })
         .unwrap_or("");
     assert!(table_slice.contains("Молоко Лента 2,5%"));
-    assert!(!table_slice.contains("Напиток овсяный NEMOLOKO"));
-
-    let cart_slice = html_filtered
-        .find("<div id=\"cart\"")
-        .and_then(|idx| html_filtered.get(idx..))
-        .unwrap_or("");
-    assert!(cart_slice.contains("Напиток овсяный NEMOLOKO"));
-    assert!(!cart_slice.contains("Молоко Лента 2,5%"));
+    assert!(!table_slice.contains("Лук репчатый, весовой"));
     Ok(())
 }

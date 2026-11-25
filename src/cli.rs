@@ -10,7 +10,8 @@ use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin, validate_radius_km};
 use crate::model::{
     CatalogCapability, ManualPrice, ProductCategory, ProductOffer, ProviderReport, Store,
-    StoreComparisonRow, StoreSource, format_kopecks, parse_rubles_to_kopecks, sanitize_text,
+    StoreComparisonRow, StoreSource, format_kopecks, format_price_label, parse_rubles_to_kopecks,
+    sanitize_text,
 };
 use crate::providers::{
     OfferQuery, OfferSort, aggregate_offers, build_http_client, compare_offers_by_store,
@@ -978,9 +979,9 @@ fn emit_products_search(
                     .map_or_else(String::new, |pct| format!(" (-{pct}%)"));
                 writeln!(
                     out,
-                    "  {:<4} | {:>11}{} | {:>5.2} km | {} | {} [{}]",
+                    "  {:<4} | {:>14}{} | {:>5.2} km | {} | {} [{}]",
                     offer.offer_id,
-                    format_kopecks(offer.price_kopecks),
+                    format_price_label(offer.price_kopecks, offer.is_weight),
                     discount_tag,
                     offer.store_distance_km,
                     offer.store_name,
@@ -1017,8 +1018,8 @@ fn emit_products_compare(
                 let marker = if idx == 0 { "BEST" } else { "    " };
                 writeln!(
                     out,
-                    "  [{marker}] {:>11} | {:>5.2} km | {} ({}) | {} ({} offers, id={})",
-                    format_kopecks(row.cheapest_price_kopecks),
+                    "  [{marker}] {:>14} | {:>5.2} km | {} ({}) | {} ({} offers, id={})",
+                    format_price_label(row.cheapest_price_kopecks, row.cheapest_is_weight),
                     row.store_distance_km,
                     row.store_name,
                     row.store_address,

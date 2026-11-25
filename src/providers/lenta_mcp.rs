@@ -1,4 +1,5 @@
 use std::thread;
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use crate::model::{
 use crate::providers::nominatim;
 
 const LENTA_MCP_URL: &str = "https://mcp.lenta.com/mcp";
+const DETAILS_TIMEOUT_SECS: u64 = 4;
 
 #[derive(Debug, Serialize)]
 struct JsonRpcRequest<'a> {
@@ -92,8 +94,31 @@ struct LentaProductItem {
     discount_percent: Option<u32>,
     stock: Option<f64>,
     package: Option<String>,
+    slug: Option<String>,
     url: Option<String>,
     image: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductDetailsEnvelope {
+    data: Option<ProductDetailsData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductDetailsData {
+    item: Option<LentaWeightInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct LentaWeightInfo {
+    #[serde(rename = "isWeight", default)]
+    pub is_weight: bool,
+    #[serde(rename = "weightGrams")]
+    pub weight_grams: Option<u32>,
+    #[serde(rename = "pricePerKg")]
+    pub price_per_kg: Option<f64>,
+    #[serde(rename = "pricePerKgRegular")]
+    pub price_per_kg_regular: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,27 +331,121 @@ pub fn search_store_products(
         }
         let items = parsed.data.map_or_else(Vec::new, |data| data.items);
         if !items.is_empty() {
-            return Ok(map_products(store, channel, items));
+            return Ok(map_products(client, store, alias_id, channel, items));
         }
     }
 
     Ok(Vec::new())
 }
 
-fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> Vec<ProductOffer> {
+#[must_use]
+pub fn resolve_per_kg_pricing(
+    item_price: f64,
+    item_regular: Option<f64>,
+    weight_info: Option<LentaWeightInfo>,
+) -> (f64, Option<f64>, bool) {
+    let Some(info) = weight_info.filter(|details| details.is_weight) else {
+        return (item_price, item_regular, false);
+    };
+    let price_kg = info
+        .price_per_kg
+        .filter(|val| val.is_finite() && *val > 0.0)
+        .or_else(|| scale_price_to_kg(item_price, info.weight_grams))
+        .unwrap_or(item_price);
+    let regular_kg = info
+        .price_per_kg_regular
+        .filter(|val| val.is_finite() && *val > 0.0)
+        .or_else(|| item_regular.and_then(|reg| scale_price_to_kg(reg, info.weight_grams)));
+    (price_kg, regular_kg, true)
+}
+
+fn scale_price_to_kg(price: f64, weight_grams: Option<u32>) -> Option<f64> {
+    let grams = weight_grams.filter(|val| *val > 0)?;
+    let scaled = price * 1000.0 / f64::from(grams);
+    (scaled.is_finite() && scaled > 0.0).then_some(scaled)
+}
+
+fn is_weight_candidate(item: &LentaProductItem) -> bool {
+    let empty_pkg = item
+        .package
+        .as_deref()
+        .is_none_or(|pkg| pkg.trim().is_empty());
+    if empty_pkg {
+        return true;
+    }
+    let name_lower = item.name.to_lowercase();
+    let slug_lower = item.slug.as_deref().unwrap_or("").to_lowercase();
+    name_lower.contains("весов") || name_lower.contains("развес") || slug_lower.contains("-ves")
+}
+
+fn fetch_weight_info(
+    client: &Client,
+    store_id: u64,
+    channel: &str,
+    product_id: u64,
+) -> Option<LentaWeightInfo> {
+    let args = serde_json::json!({
+        "id": product_id,
+        "storeId": store_id,
+        "channel": channel,
+    });
+    let text = call_mcp_tool_with_timeout(
+        client,
+        "storefront_product_details",
+        args,
+        Some(Duration::from_secs(DETAILS_TIMEOUT_SECS)),
+    )
+    .ok()?;
+    let parsed: ProductDetailsEnvelope = serde_json::from_str(&text).ok()?;
+    parsed.data?.item
+}
+
+fn map_products(
+    client: &Client,
+    store: &Store,
+    alias_id: u64,
+    channel: &str,
+    items: Vec<LentaProductItem>,
+) -> Vec<ProductOffer> {
+    let weight_infos: Vec<Option<LentaWeightInfo>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(items.len());
+        for item in &items {
+            let candidate = is_weight_candidate(item);
+            let product_id = item.id;
+            handles.push(scope.spawn(move || {
+                candidate
+                    .then(|| fetch_weight_info(client, alias_id, channel, product_id))
+                    .flatten()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().ok().flatten())
+            .collect()
+    });
+
     let mut offers = Vec::new();
-    for item in items {
-        let Ok(price_kopecks) = f64_rubles_to_kopecks(item.price) else {
+    for (item, weight_info) in items.into_iter().zip(weight_infos) {
+        let (effective_price, effective_regular, is_weight) =
+            resolve_per_kg_pricing(item.price, item.price_regular, weight_info);
+        let Ok(price_kopecks) = f64_rubles_to_kopecks(effective_price) else {
             continue;
         };
-        let regular_price_kopecks = item
-            .price_regular
-            .and_then(|val| f64_rubles_to_kopecks(val).ok());
+        let regular_price_kopecks =
+            effective_regular.and_then(|val| f64_rubles_to_kopecks(val).ok());
         let name = sanitize_text(&item.name);
         if name.is_empty() {
             continue;
         }
         let category = ProductCategory::classify_name(&name);
+        let unit = if is_weight {
+            Some("кг".to_owned())
+        } else {
+            item.package
+                .as_deref()
+                .map(sanitize_text)
+                .filter(|val| !val.is_empty())
+        };
         offers.push(ProductOffer {
             offer_id: String::new(),
             store_id: store.id.clone(),
@@ -335,11 +454,7 @@ fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> V
             store_distance_km: store.distance_km,
             product_id: format!("lenta-sku:{}", item.id),
             name,
-            unit: item
-                .package
-                .as_deref()
-                .map(sanitize_text)
-                .filter(|val| !val.is_empty()),
+            unit,
             barcode: None,
             price_kopecks,
             regular_price_kopecks,
@@ -348,6 +463,7 @@ fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> V
             url: item.url,
             image_url: item.image.as_deref().and_then(sanitize_https_url),
             category: Some(category),
+            is_weight,
             source: format!("lenta-mcp:{channel}"),
         });
     }
@@ -355,6 +471,15 @@ fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> V
 }
 
 fn call_mcp_tool(client: &Client, tool_name: &str, arguments: Value) -> Result<String> {
+    call_mcp_tool_with_timeout(client, tool_name, arguments, None)
+}
+
+fn call_mcp_tool_with_timeout(
+    client: &Client,
+    tool_name: &str,
+    arguments: Value,
+    timeout: Option<Duration>,
+) -> Result<String> {
     let payload = JsonRpcRequest {
         jsonrpc: "2.0",
         id: 1,
@@ -365,12 +490,14 @@ fn call_mcp_tool(client: &Client, tool_name: &str, arguments: Value) -> Result<S
         },
     };
 
-    let response = client
+    let mut req = client
         .post(LENTA_MCP_URL)
         .header("Accept", "application/json, text/event-stream")
-        .json(&payload)
-        .send()?
-        .error_for_status()?;
+        .json(&payload);
+    if let Some(dur) = timeout {
+        req = req.timeout(dur);
+    }
+    let response = req.send()?.error_for_status()?;
 
     let rpc: JsonRpcResponse = response.json()?;
     if let Some(error_val) = rpc.error {

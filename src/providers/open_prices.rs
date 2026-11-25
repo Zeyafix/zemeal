@@ -205,6 +205,7 @@ fn fetch_location_prices(
             url: None,
             image_url,
             category: Some(category),
+            is_weight: false,
             source: "open-prices".to_owned(),
         });
     }

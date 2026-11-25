@@ -433,6 +433,7 @@ pub fn compare_offers_by_store(offers: &[ProductOffer]) -> Vec<StoreComparisonRo
                 cheapest_offer_id: best.offer_id.clone(),
                 cheapest_product_name: best.name.clone(),
                 cheapest_price_kopecks: best.price_kopecks,
+                cheapest_is_weight: best.is_weight,
                 source: best.source.clone(),
             });
         }

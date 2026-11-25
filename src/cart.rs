@@ -32,6 +32,8 @@ pub struct CartItem {
     pub note: Option<String>,
     #[serde(default)]
     pub category: Option<ProductCategory>,
+    #[serde(default)]
+    pub is_weight: bool,
 }
 
 impl CartItem {
@@ -114,6 +116,7 @@ impl Cart {
             existing.quantity = existing.quantity.saturating_add(quantity);
             existing.price_kopecks = offer.price_kopecks;
             existing.regular_price_kopecks = offer.regular_price_kopecks;
+            existing.is_weight = offer.is_weight;
             if existing.category.is_none() {
                 existing.category = Some(offer.effective_category());
             }
@@ -147,6 +150,7 @@ impl Cart {
             source: offer.source.clone(),
             note: cleaned_note,
             category: Some(offer.effective_category()),
+            is_weight: offer.is_weight,
         });
 
         Ok(item_id)
@@ -194,6 +198,7 @@ impl Cart {
             source: "manual-note".to_owned(),
             note: cleaned_note,
             category: Some(resolved_category),
+            is_weight: false,
         });
 
         Ok(item_id)

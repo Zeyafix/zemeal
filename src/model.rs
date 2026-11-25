@@ -510,6 +510,8 @@ pub struct ProductOffer {
     pub image_url: Option<String>,
     #[serde(default)]
     pub category: Option<ProductCategory>,
+    #[serde(default)]
+    pub is_weight: bool,
     pub source: String,
 }
 
@@ -539,6 +541,8 @@ pub struct StoreComparisonRow {
     pub cheapest_offer_id: String,
     pub cheapest_product_name: String,
     pub cheapest_price_kopecks: u64,
+    #[serde(default)]
+    pub cheapest_is_weight: bool,
     pub source: String,
 }
 
@@ -566,6 +570,8 @@ pub struct LocalFeedOffer {
     pub image_url: Option<String>,
     #[serde(default)]
     pub category: Option<ProductCategory>,
+    #[serde(default)]
+    pub is_weight: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -659,6 +665,15 @@ pub fn f64_rubles_to_kopecks(value: f64) -> Result<u64> {
 #[must_use]
 pub fn format_kopecks(kopecks: u64) -> String {
     format!("{}.{:02} RUB", kopecks / 100, kopecks % 100)
+}
+
+#[must_use]
+pub fn format_price_label(kopecks: u64, is_weight: bool) -> String {
+    if is_weight {
+        format!("{}/кг", format_kopecks(kopecks))
+    } else {
+        format_kopecks(kopecks)
+    }
 }
 
 #[must_use]

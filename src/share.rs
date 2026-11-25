@@ -49,6 +49,8 @@ struct WireCartItem {
     n: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cat: Option<ProductCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    w: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,6 +99,7 @@ pub fn encode_cart(cart: &Cart, location: Option<&LocationPin>) -> Result<String
             src: sanitize_text(&item.source),
             n: item.note.as_deref().map(sanitize_text),
             cat: Some(item.effective_category()),
+            w: item.is_weight.then_some(true),
         })
         .collect();
 
@@ -253,6 +256,7 @@ fn decode_wire_items(wire_items: Vec<WireCartItem>) -> Result<Vec<CartItem>> {
                 .map(|val| sanitize_text(&val))
                 .filter(|v| !v.is_empty()),
             category: item.cat,
+            is_weight: item.w.unwrap_or(false),
         });
     }
     Ok(items)

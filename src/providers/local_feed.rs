@@ -177,6 +177,7 @@ pub fn search_feeds_and_manual(
                 url: None,
                 image_url: raw_offer.image_url.as_deref().and_then(sanitize_https_url),
                 category: Some(category),
+                is_weight: raw_offer.is_weight,
                 source: format!("feed:{}", feed.id),
             });
         }
@@ -207,6 +208,7 @@ pub fn search_feeds_and_manual(
             url: None,
             image_url: None,
             category: Some(category),
+            is_weight: false,
             source: "manual-price".to_owned(),
         });
     }
