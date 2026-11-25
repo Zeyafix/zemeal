@@ -589,7 +589,17 @@ fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Resul
     if let Some(first) = state.cart.items.first_mut() {
         first.image_url = None;
     }
-    state.last_offers = offers;
+    let backfilled = state.cart.backfill_images_from_offers(&offers);
+    assert_eq!(backfilled, 1);
+    assert_eq!(
+        state
+            .cart
+            .items
+            .first()
+            .and_then(|item| item.image_url.as_deref()),
+        Some("https://cdn.api.lenta.com/sample-milk.webp")
+    );
+    state.last_offers.clear();
 
     let ctx = ViewContext {
         camera,
@@ -610,6 +620,10 @@ fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Resul
     };
 
     let html_unchecked = render_page(&state, &ctx);
+    assert!(html_unchecked.contains("max-width:1280px;margin:0 auto"));
+    assert!(html_unchecked.contains(
+        ".cart-title-btn::after{content:\"\";position:absolute;inset:0;z-index:1;border-radius:8px}"
+    ));
     let cart_unchecked = extract_section(&html_unchecked, "<div id=\"cart\"", "<div id=\"share\"");
     assert!(cart_unchecked.contains("class=\"cart-thumb\""));
     assert!(cart_unchecked.contains("https://cdn.api.lenta.com/sample-milk.webp"));

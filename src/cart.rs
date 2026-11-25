@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZemealError};
-use crate::model::{ProductCategory, ProductOffer, Store, sanitize_https_url, sanitize_text};
+use crate::model::{
+    LocalFeed, ProductCategory, ProductOffer, Store, sanitize_https_url, sanitize_text,
+};
 
 const MAX_UNDO_HISTORY: usize = 50;
 
@@ -294,6 +296,45 @@ impl Cart {
         let previous = self.undo_stack.pop().ok_or(ZemealError::UndoEmpty)?;
         self.items = previous;
         Ok(())
+    }
+
+    pub fn backfill_images_from_offers(&mut self, offers: &[ProductOffer]) -> usize {
+        let mut updated = 0usize;
+        for item in &mut self.items {
+            if item.image_url.is_some() {
+                continue;
+            }
+            if let Some(url) = offers
+                .iter()
+                .find(|offer| offer.product_id == item.product_id)
+                .and_then(|offer| offer.image_url.as_deref())
+                .and_then(sanitize_https_url)
+            {
+                item.image_url = Some(url);
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    pub fn backfill_images_from_feeds(&mut self, feeds: &[LocalFeed]) -> usize {
+        let mut updated = 0usize;
+        for item in &mut self.items {
+            if item.image_url.is_some() {
+                continue;
+            }
+            if let Some(url) = feeds
+                .iter()
+                .flat_map(|feed| feed.offers.iter())
+                .find(|offer| offer.product_id == item.product_id)
+                .and_then(|offer| offer.image_url.as_deref())
+                .and_then(sanitize_https_url)
+            {
+                item.image_url = Some(url);
+                updated += 1;
+            }
+        }
+        updated
     }
 
     #[must_use]

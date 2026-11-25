@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,7 @@ use crate::model::{
 };
 use crate::providers::{
     OfferQuery, OfferSort, aggregate_offers, build_http_client, compare_offers_by_store,
-    discover_nearby_stores, local_feed, nominatim,
+    discover_nearby_stores, hydrate_cart_images, local_feed, nominatim,
 };
 use crate::share::{DecodedSharedCart, decode_cart, encode_cart};
 use crate::state::AppState;
@@ -534,6 +535,7 @@ fn handle_products(
             );
             state.last_query = Some(search_text.clone());
             state.last_offers = offers;
+            let _backfilled = state.cart.backfill_images_from_offers(&state.last_offers);
             state.save(state_path)?;
 
             let shown: Vec<ProductOffer> =
@@ -563,6 +565,7 @@ fn handle_products(
             );
             state.last_query = Some(args.query.clone());
             state.last_offers = offers;
+            let _backfilled = state.cart.backfill_images_from_offers(&state.last_offers);
             state.save(state_path)?;
 
             let comparison = compare_offers_by_store(&state.last_offers);
@@ -637,6 +640,9 @@ fn handle_cart(
             emit_cart_summary(&state.cart.summarize(), None, None, format)
         }
         CartAction::Show { category, store } => {
+            if hydrate_cart_images(state, &mut HashSet::new(), true) > 0 {
+                state.save(state_path)?;
+            }
             let parsed_cat = parse_optional_category(category.as_deref())?;
             emit_cart_summary(
                 &state.cart.summarize(),
@@ -645,7 +651,7 @@ fn handle_cart(
                 format,
             )
         }
-        CartAction::ExportHash => handle_cart_export(state, format),
+        CartAction::ExportHash => handle_cart_export(state, state_path, format),
         CartAction::InspectHash { hash } => {
             let decoded = decode_cart(&hash)?;
             emit_decoded_cart(&decoded, format)
@@ -691,7 +697,10 @@ fn handle_cart_add_custom(
     )
 }
 
-fn handle_cart_export(state: &AppState, format: OutputFormat) -> Result<()> {
+fn handle_cart_export(state: &mut AppState, state_path: &Path, format: OutputFormat) -> Result<()> {
+    if hydrate_cart_images(state, &mut HashSet::new(), true) > 0 {
+        state.save(state_path)?;
+    }
     let hash = encode_cart(&state.cart, state.location.as_ref())?;
     let payload = ExportHashOutput {
         bytes: hash.len(),
@@ -716,6 +725,7 @@ fn handle_cart_import(
     if apply_location && let Some(pin) = decoded.location {
         state.location = Some(pin);
     }
+    let _hydrated = hydrate_cart_images(state, &mut HashSet::new(), true);
     state.save(state_path)?;
     emit_action(
         "imported",

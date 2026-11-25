@@ -5,6 +5,7 @@ pub mod open_prices;
 pub mod overpass;
 
 use std::collections::{BTreeMap, HashSet};
+use std::hash::BuildHasher;
 use std::thread;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use crate::model::{
     CatalogCapability, LocalFeed, ManualPrice, ProductCategory, ProductOffer, ProviderReport,
     Store, StoreComparisonRow, StoreSource,
 };
+use crate::state::AppState;
 
 const USER_AGENT: &str = "zemeal-prototype/0.1 (https://github.com/Zeyafix/zemeal)";
 const HTTP_TIMEOUT_SECS: u64 = 25;
@@ -446,4 +448,40 @@ pub fn compare_offers_by_store(offers: &[ProductOffer]) -> Vec<StoreComparisonRo
     });
 
     rows
+}
+
+pub fn hydrate_cart_images<S: BuildHasher>(
+    state: &mut AppState,
+    attempted_remote: &mut HashSet<String, S>,
+    allow_remote: bool,
+) -> usize {
+    let mut updated = state.cart.backfill_images_from_offers(&state.last_offers);
+    updated += state.cart.backfill_images_from_feeds(&state.feeds);
+    if !allow_remote {
+        return updated;
+    }
+
+    let pending_ids: Vec<String> = state
+        .cart
+        .items
+        .iter()
+        .filter(|item| {
+            item.image_url.is_none()
+                && item.product_id.starts_with("lenta-sku:")
+                && !attempted_remote.contains(&item.product_id)
+        })
+        .map(|item| item.product_id.clone())
+        .collect();
+    if pending_ids.is_empty() {
+        return updated;
+    }
+
+    if let Ok(client) = build_http_client() {
+        updated +=
+            lenta_mcp::hydrate_cart_item_images(&client, &mut state.cart.items, attempted_remote);
+        for pid in pending_ids {
+            let _inserted = attempted_remote.insert(pid);
+        }
+    }
+    updated
 }

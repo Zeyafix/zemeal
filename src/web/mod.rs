@@ -1,7 +1,7 @@
 pub mod map;
 pub mod render;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::thread;
@@ -17,8 +17,8 @@ use crate::model::{
     parse_rubles_to_kopecks, sanitize_text,
 };
 use crate::providers::{
-    OfferQuery, OfferSort, aggregate_offers, build_http_client, discover_nearby_stores, local_feed,
-    nominatim,
+    OfferQuery, OfferSort, aggregate_offers, build_http_client, discover_nearby_stores,
+    hydrate_cart_images, local_feed, nominatim,
 };
 use crate::share::decode_cart;
 use crate::state::AppState;
@@ -40,6 +40,7 @@ struct UiSession {
     selected_search_store: String,
     selected_search_category: String,
     selected_sort: String,
+    attempted_image_hydration: HashSet<String>,
 }
 
 impl UiSession {
@@ -152,13 +153,16 @@ fn serve_index(
     query: &HashMap<String, String>,
     session: &mut UiSession,
 ) {
-    let state = match AppState::load(state_path) {
+    let mut state = match AppState::load(state_path) {
         Ok(loaded) => loaded,
         Err(err) => {
             respond_text(request, 500, &format!("State load error: {err}"));
             return;
         }
     };
+    if hydrate_cart_images(&mut state, &mut session.attempted_image_hydration, true) > 0 {
+        let _saved = state.save(state_path);
+    }
 
     let camera = session.resolve_camera(&state);
     let inspected_raw = query
@@ -676,6 +680,7 @@ fn post_products_search(
     let count = offers.len();
     state.last_query = Some(query_text.clone());
     state.last_offers = offers;
+    let _backfilled = state.cart.backfill_images_from_offers(&state.last_offers);
     state.save(state_path)?;
     session.reports = reports;
 
@@ -789,6 +794,8 @@ fn post_cart_clear(state_path: &Path) -> Result<String> {
 fn post_cart_undo(state_path: &Path) -> Result<String> {
     let mut state = AppState::load(state_path)?;
     state.cart.undo()?;
+    let mut attempted = HashSet::new();
+    let _backfilled = hydrate_cart_images(&mut state, &mut attempted, false);
     state.save(state_path)?;
     Ok("Последнее действие в корзине отменено".to_owned())
 }
@@ -823,6 +830,7 @@ fn post_cart_share_action(
         session.camera = Some(MapCamera::for_pin(&pin));
         state.location = Some(pin);
     }
+    let _hydrated = hydrate_cart_images(&mut state, &mut session.attempted_image_hydration, true);
     state.save(state_path)?;
     Ok(format!(
         "Импортировано позиций из хеша: {count} (можно откатить кнопкой «Отменить»)"

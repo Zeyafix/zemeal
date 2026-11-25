@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::thread;
 use std::time::Duration;
 
@@ -5,6 +7,7 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::cart::CartItem;
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{
@@ -106,7 +109,14 @@ struct ProductDetailsEnvelope {
 
 #[derive(Debug, Deserialize)]
 struct ProductDetailsData {
-    item: Option<LentaWeightInfo>,
+    item: Option<ProductDetailsItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductDetailsItem {
+    #[serde(flatten)]
+    weight: LentaWeightInfo,
+    image: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -378,12 +388,12 @@ fn is_weight_candidate(item: &LentaProductItem) -> bool {
     name_lower.contains("весов") || name_lower.contains("развес") || slug_lower.contains("-ves")
 }
 
-fn fetch_weight_info(
+fn fetch_product_details(
     client: &Client,
     store_id: u64,
     channel: &str,
     product_id: u64,
-) -> Option<LentaWeightInfo> {
+) -> Option<ProductDetailsItem> {
     let args = serde_json::json!({
         "id": product_id,
         "storeId": store_id,
@@ -398,6 +408,101 @@ fn fetch_weight_info(
     .ok()?;
     let parsed: ProductDetailsEnvelope = serde_json::from_str(&text).ok()?;
     parsed.data?.item
+}
+
+fn fetch_weight_info(
+    client: &Client,
+    store_id: u64,
+    channel: &str,
+    product_id: u64,
+) -> Option<LentaWeightInfo> {
+    fetch_product_details(client, store_id, channel, product_id).map(|details| details.weight)
+}
+
+fn parse_lenta_cart_target(item: &CartItem) -> Option<(u64, u64, &str)> {
+    let product_id = item
+        .product_id
+        .strip_prefix("lenta-sku:")?
+        .parse::<u64>()
+        .ok()?;
+    let store_id = item.store_id.strip_prefix("lenta:")?.parse::<u64>().ok()?;
+    let channel = item
+        .source
+        .strip_prefix("lenta-mcp:")
+        .filter(|ch| *ch == "locc" || *ch == "lo")
+        .unwrap_or("locc");
+    Some((store_id, product_id, channel))
+}
+
+fn fetch_cart_item_image(
+    client: &Client,
+    store_id: u64,
+    product_id: u64,
+    primary_channel: &str,
+) -> Option<String> {
+    let fallback_channel = if primary_channel == "locc" {
+        "lo"
+    } else {
+        "locc"
+    };
+    for channel in [primary_channel, fallback_channel] {
+        if let Some(url) = fetch_product_details(client, store_id, channel, product_id)
+            .and_then(|details| details.image)
+            .and_then(|raw| sanitize_https_url(&raw))
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+pub fn hydrate_cart_item_images<S: BuildHasher>(
+    client: &Client,
+    items: &mut [CartItem],
+    skip_product_ids: &HashSet<String, S>,
+) -> usize {
+    let targets: Vec<(usize, u64, u64, &str)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.image_url.is_none() && !skip_product_ids.contains(&item.product_id)
+        })
+        .filter_map(|(idx, item)| {
+            let (store_id, product_id, channel) = parse_lenta_cart_target(item)?;
+            Some((idx, store_id, product_id, channel))
+        })
+        .collect();
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let fetched: Vec<(usize, Option<String>)> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(targets.len());
+        for (idx, store_id, product_id, channel) in targets {
+            handles.push(scope.spawn(move || {
+                (
+                    idx,
+                    fetch_cart_item_image(client, store_id, product_id, channel),
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+
+    let mut updated = 0usize;
+    for (idx, maybe_url) in fetched {
+        if let Some(url) = maybe_url
+            && let Some(item) = items.get_mut(idx)
+            && item.image_url.is_none()
+        {
+            item.image_url = Some(url);
+            updated += 1;
+        }
+    }
+    updated
 }
 
 fn map_products(
