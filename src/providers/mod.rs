@@ -47,6 +47,7 @@ pub fn discover_nearby_stores(
     pin: &LocationPin,
     feeds: &[LocalFeed],
     manual_prices: &[ManualPrice],
+    cached_stores: &[Store],
 ) -> (Vec<Store>, Vec<ProviderReport>) {
     let mut stores = Vec::new();
     let mut reports = Vec::new();
@@ -68,11 +69,20 @@ pub fn discover_nearby_stores(
             });
         }
         Err(err) => {
+            let kept = retain_cached_by_source(
+                cached_stores,
+                StoreSource::LentaMcp,
+                pin,
+                feeds,
+                manual_prices,
+                &mut seen_ids,
+                &mut stores,
+            );
             reports.push(ProviderReport {
                 provider: "lenta-mcp".to_owned(),
-                stores_found: 0,
+                stores_found: kept,
                 offers_found: 0,
-                warning: Some(err.to_string()),
+                warning: Some(format!("{err} (retained {kept} cached)")),
             });
         }
     }
@@ -96,11 +106,20 @@ pub fn discover_nearby_stores(
             });
         }
         Err(err) => {
+            let kept = retain_cached_by_source(
+                cached_stores,
+                StoreSource::OsmOverpass,
+                pin,
+                feeds,
+                manual_prices,
+                &mut seen_ids,
+                &mut stores,
+            );
             reports.push(ProviderReport {
                 provider: "osm-overpass".to_owned(),
-                stores_found: 0,
+                stores_found: kept,
                 offers_found: 0,
-                warning: Some(err.to_string()),
+                warning: Some(format!("{err} (retained {kept} cached)")),
             });
         }
     }
@@ -128,6 +147,37 @@ pub fn discover_nearby_stores(
     });
 
     (stores, reports)
+}
+
+fn retain_cached_by_source(
+    cached_stores: &[Store],
+    source: StoreSource,
+    pin: &LocationPin,
+    feeds: &[LocalFeed],
+    manual_prices: &[ManualPrice],
+    seen_ids: &mut HashSet<String>,
+    out: &mut Vec<Store>,
+) -> usize {
+    let mut kept = 0usize;
+    for store in cached_stores {
+        if store.source != source || store.distance_km > pin.radius_km {
+            continue;
+        }
+        let mut cloned = store.clone();
+        if source == StoreSource::OsmOverpass {
+            cloned.capability =
+                if local_feed::store_has_local_catalog(&cloned, feeds, manual_prices) {
+                    CatalogCapability::LocalCatalog
+                } else {
+                    CatalogCapability::DiscoveryOnly
+                };
+        }
+        if seen_ids.insert(cloned.id.clone()) {
+            out.push(cloned);
+            kept += 1;
+        }
+    }
+    kept
 }
 
 #[must_use]

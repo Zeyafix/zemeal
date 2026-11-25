@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Result, ZemealError};
-use crate::geo::{LocationPin, round_distance_km};
+use crate::geo::{Coordinates, LocationPin, round_distance_km};
 use crate::model::{
     CatalogCapability, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_text,
 };
@@ -91,6 +91,23 @@ struct LentaProductItem {
     url: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct StoresListEnvelope {
+    data: Option<StoresListData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoresListData {
+    #[serde(default)]
+    items: Vec<LentaStoreDirectoryItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LentaStoreDirectoryItem {
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+}
+
 pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Store>> {
     let args = serde_json::json!({
         "latitude": pin.coords.lat,
@@ -118,12 +135,13 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
             sanitize_text(&hub.format),
             sanitize_text(&hub.name)
         );
+        let coords = lookup_hub_coords(client, hub.alias_id);
         stores.push(Store {
             id: store_id,
             name: display_name,
             brand: Some("Лента".to_owned()),
             address: sanitize_text(&hub.address),
-            coords: None,
+            coords,
             distance_km,
             source: StoreSource::LentaMcp,
             external_id: hub.alias_id.to_string(),
@@ -135,6 +153,17 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
     }
 
     Ok(stores)
+}
+
+fn lookup_hub_coords(client: &Client, alias_id: u64) -> Option<Coordinates> {
+    let args = serde_json::json!({
+        "query": alias_id.to_string(),
+        "page": 1,
+    });
+    let text = call_mcp_tool(client, "storefront_stores_list", args).ok()?;
+    let parsed: StoresListEnvelope = serde_json::from_str(&text).ok()?;
+    let first = parsed.data?.items.into_iter().next()?;
+    Coordinates::new(first.latitude?, first.longitude?).ok()
 }
 
 pub fn search_store_products(

@@ -18,6 +18,7 @@ use crate::providers::{
 };
 use crate::share::{DecodedSharedCart, decode_cart, encode_cart};
 use crate::state::AppState;
+use crate::web;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -116,6 +117,13 @@ pub enum Command {
     Price {
         #[command(subcommand)]
         action: PriceAction,
+    },
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
     },
 }
 
@@ -354,6 +362,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Cart { action } => handle_cart(action, &mut state, &state_path, format),
         Command::Feed { action } => handle_feed(action, &mut state, &state_path, format),
         Command::Price { action } => handle_price(action, &mut state, &state_path, format),
+        Command::Serve { host, port } => web::serve(&host, port, &state_path),
     }
 }
 
@@ -380,7 +389,7 @@ fn handle_location(
             };
             pin.radius_km = km;
             let updated = pin.clone();
-            state.stores.clear();
+            state.stores.retain(|store| store.distance_km <= km);
             state.last_offers.clear();
             state.save(state_path)?;
             emit_location(Some(&updated), format)
@@ -430,8 +439,13 @@ fn handle_stores(
         StoresAction::Refresh => {
             let pin = state.location.clone().ok_or(ZemealError::LocationNotSet)?;
             let client = build_http_client()?;
-            let (stores, reports) =
-                discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices);
+            let (stores, reports) = discover_nearby_stores(
+                &client,
+                &pin,
+                &state.feeds,
+                &state.manual_prices,
+                &state.stores,
+            );
             state.stores = stores;
             state.save(state_path)?;
             emit_stores_refresh(&pin, &state.stores, &reports, format)
@@ -483,7 +497,7 @@ fn handle_products(
 
     if state.stores.is_empty() {
         let (stores, _reports) =
-            discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices);
+            discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices, &[]);
         state.stores = stores;
     }
 

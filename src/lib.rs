@@ -6,3 +6,4 @@ pub mod model;
 pub mod providers;
 pub mod share;
 pub mod state;
+pub mod web;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -9,6 +10,7 @@ use crate::model::{ProductOffer, Store, f64_rubles_to_kopecks, sanitize_text};
 
 const OPEN_PRICES_BASE: &str = "https://prices.openfoodfacts.org/api/v1";
 const MAX_LOCATIONS_TO_QUERY: usize = 10;
+const OPEN_PRICES_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Deserialize)]
 struct LocationsPage {
@@ -64,6 +66,7 @@ pub fn search_nearby_prices(
     let url = format!("{OPEN_PRICES_BASE}/locations");
     let response = client
         .get(url)
+        .timeout(Duration::from_secs(OPEN_PRICES_TIMEOUT_SECS))
         .query(&[("osm_address_country_code", "RU"), ("size", "100")])
         .send()?
         .error_for_status()?;
@@ -112,6 +115,7 @@ fn fetch_location_prices(
     let loc_id_str = loc.id.to_string();
     let prices_resp = client
         .get(prices_url)
+        .timeout(Duration::from_secs(OPEN_PRICES_TIMEOUT_SECS))
         .query(&[("location_id", loc_id_str.as_str()), ("size", "50")])
         .send()?
         .error_for_status()?;

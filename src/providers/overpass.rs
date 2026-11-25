@@ -13,7 +13,7 @@ const OVERPASS_ENDPOINTS: [&str; 3] = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 ];
-const OVERPASS_REQUEST_TIMEOUT_SECS: u64 = 12;
+const OVERPASS_REQUEST_TIMEOUT_SECS: u64 = 6;
 
 #[derive(Debug, Deserialize)]
 struct OverpassResponse {
@@ -47,7 +47,7 @@ pub fn fetch_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Sto
         lon = pin.coords.lon
     );
 
-    let mut last_error = String::from("no endpoints attempted");
+    let mut errors = Vec::new();
     for endpoint in OVERPASS_ENDPOINTS {
         let attempt = client
             .post(endpoint)
@@ -60,22 +60,22 @@ pub fn fetch_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Sto
                 Ok(ok_resp) => match ok_resp.json::<OverpassResponse>() {
                     Ok(parsed) => return Ok(map_elements(parsed.elements, pin)),
                     Err(err) => {
-                        last_error = format!("{endpoint}: {err}");
+                        errors.push(format!("{endpoint}: {err}"));
                     }
                 },
                 Err(err) => {
-                    last_error = format!("{endpoint}: {err}");
+                    errors.push(format!("{endpoint}: {err}"));
                 }
             },
             Err(err) => {
-                last_error = format!("{endpoint}: {err}");
+                errors.push(format!("{endpoint}: {err}"));
             }
         }
     }
 
     Err(ZemealError::Provider {
         provider: "osm-overpass".to_owned(),
-        message: last_error,
+        message: errors.join(" | "),
     })
 }
 

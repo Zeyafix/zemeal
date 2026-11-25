@@ -1,0 +1,723 @@
+pub mod map;
+pub mod render;
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use chrono::Utc;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use crate::cart::ImportMode;
+use crate::error::{Result, ZemealError};
+use crate::geo::{Coordinates, DEFAULT_RADIUS_KM, LocationPin, validate_radius_km};
+use crate::model::{
+    CatalogCapability, ManualPrice, ProviderReport, StoreSource, parse_rubles_to_kopecks,
+    sanitize_text,
+};
+use crate::providers::{
+    OfferQuery, OfferSort, aggregate_offers, build_http_client, discover_nearby_stores, local_feed,
+    nominatim,
+};
+use crate::share::decode_cart;
+use crate::state::AppState;
+use crate::web::map::{click_to_coordinates, render_overlay_svg};
+use crate::web::render::{ViewContext, render_page};
+
+const MAX_POST_BODY_BYTES: u64 = 131_072;
+const DEFAULT_SPB_LAT: f64 = 59.847_993_4;
+const DEFAULT_SPB_LON: f64 = 30.261_357_2;
+const CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://tile.openstreetmap.org data:; style-src 'unsafe-inline'; script-src 'none'; form-action 'self'; frame-ancestors 'self'";
+
+#[derive(Debug, Default)]
+struct FlashStore {
+    notice: Option<String>,
+    error: Option<String>,
+    reports: Vec<ProviderReport>,
+    inspected_hash: Option<String>,
+}
+
+pub fn serve(host: &str, port: u16, state_path: &Path) -> Result<()> {
+    let bind_addr = format!("{host}:{port}");
+    let server = Server::http(&bind_addr).map_err(|err| ZemealError::Provider {
+        provider: "web-server".to_owned(),
+        message: format!("failed to bind {bind_addr}: {err}"),
+    })?;
+    let origin_url = format!("http://{bind_addr}");
+    {
+        let mut out = io::stdout().lock();
+        let _res = writeln!(
+            out,
+            "ZeMeal browser UI running at {origin_url} (state: {})",
+            state_path.display()
+        );
+    }
+
+    let mut flash = FlashStore::default();
+    for request in server.incoming_requests() {
+        handle_request(request, state_path, &origin_url, &mut flash);
+    }
+    Ok(())
+}
+
+fn handle_request(
+    mut request: Request,
+    state_path: &Path,
+    origin_url: &str,
+    flash: &mut FlashStore,
+) {
+    let raw_url = request.url().to_owned();
+    let (path, query_str) = raw_url
+        .split_once('?')
+        .map_or((raw_url.as_str(), ""), |(p, q)| (p, q));
+    let query = parse_form_pairs(query_str.as_bytes());
+    let method = request.method().clone();
+
+    if method == Method::Get && path == "/map-overlay.svg" {
+        serve_map_overlay(request, state_path);
+        return;
+    }
+
+    if method == Method::Get && path == "/api/state" {
+        serve_api_state(request, state_path);
+        return;
+    }
+
+    if method == Method::Get && path == "/" {
+        serve_index(request, state_path, origin_url, &query, flash);
+        return;
+    }
+
+    if method == Method::Post {
+        if !is_loopback_origin(&request) {
+            respond_text(request, 403, "Forbidden: non-local origin");
+            return;
+        }
+        let body = match read_bounded_body(&mut request) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                flash.error = Some(err.to_string());
+                respond_redirect(request, "/");
+                return;
+            }
+        };
+        let form = parse_form_pairs(&body);
+        dispatch_post(path, &form, state_path, flash);
+        respond_redirect(request, "/");
+        return;
+    }
+
+    respond_text(request, 404, "Not found");
+}
+
+fn serve_index(
+    request: Request,
+    state_path: &Path,
+    origin_url: &str,
+    query: &HashMap<String, String>,
+    flash: &mut FlashStore,
+) {
+    let state = match AppState::load(state_path) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            respond_text(request, 500, &format!("State load error: {err}"));
+            return;
+        }
+    };
+
+    let inspected_raw = query
+        .get("inspect_hash")
+        .cloned()
+        .or_else(|| flash.inspected_hash.take());
+    let mut inspect_err = None;
+    let inspected_cart = match inspected_raw.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match decode_cart(raw) {
+            Ok(decoded) => Some(decoded),
+            Err(err) => {
+                inspect_err = Some(err.to_string());
+                None
+            }
+        },
+        _ => None,
+    };
+
+    let ctx = ViewContext {
+        notice: flash.notice.take(),
+        error: flash.error.take().or(inspect_err),
+        reports: std::mem::take(&mut flash.reports),
+        store_filter: query.get("store").cloned().unwrap_or_default(),
+        brand_filter: query.get("brand").cloned().unwrap_or_default(),
+        catalog_only: query.get("catalog_only").is_some_and(|v| v == "1"),
+        inspected_hash: inspected_raw,
+        inspected_cart,
+        origin_url: origin_url.to_owned(),
+    };
+
+    let html = render_page(&state, &ctx);
+    respond_html(request, 200, html);
+}
+
+fn serve_map_overlay(request: Request, state_path: &Path) {
+    let state = AppState::load(state_path).unwrap_or_default();
+    let center = state.location.as_ref().map_or(
+        Coordinates {
+            lat: DEFAULT_SPB_LAT,
+            lon: DEFAULT_SPB_LON,
+        },
+        |pin| pin.coords,
+    );
+    let radius_km = state
+        .location
+        .as_ref()
+        .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km);
+    let svg = render_overlay_svg(center, radius_km, &state.stores);
+    let mut response = Response::from_string(svg).with_status_code(StatusCode(200));
+    add_header(
+        &mut response,
+        "Content-Type",
+        "image/svg+xml; charset=utf-8",
+    );
+    add_header(&mut response, "Cache-Control", "no-store");
+    add_header(&mut response, "X-Content-Type-Options", "nosniff");
+    let _res = request.respond(response);
+}
+
+fn serve_api_state(request: Request, state_path: &Path) {
+    match AppState::load(state_path).and_then(|st| Ok(serde_json::to_string_pretty(&st)?)) {
+        Ok(json) => {
+            let mut response = Response::from_string(json).with_status_code(StatusCode(200));
+            add_header(
+                &mut response,
+                "Content-Type",
+                "application/json; charset=utf-8",
+            );
+            add_header(&mut response, "Cache-Control", "no-store");
+            add_header(&mut response, "X-Content-Type-Options", "nosniff");
+            let _res = request.respond(response);
+        }
+        Err(err) => respond_text(request, 500, &format!("State serialization error: {err}")),
+    }
+}
+
+fn dispatch_post(
+    path: &str,
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    flash: &mut FlashStore,
+) {
+    let outcome = match path {
+        "/location/set" => post_location_set(form, state_path, flash),
+        "/location/radius" => post_location_radius(form, state_path, flash),
+        "/location/map-click" => post_location_map_click(form, state_path, flash),
+        "/location/clear" => post_location_clear(state_path),
+        "/stores/refresh" => post_stores_refresh(state_path, flash),
+        "/stores/clear" => post_stores_clear(state_path),
+        "/products/search" => post_products_search(form, state_path, flash),
+        "/cart/add" => post_cart_add(form, state_path),
+        "/cart/add-custom" => post_cart_add_custom(form, state_path),
+        "/cart/set-qty" => post_cart_set_qty(form, state_path),
+        "/cart/check" => post_cart_check(form, state_path, true),
+        "/cart/uncheck" => post_cart_check(form, state_path, false),
+        "/cart/remove" => post_cart_remove(form, state_path),
+        "/cart/clear" => post_cart_clear(state_path),
+        "/cart/undo" => post_cart_undo(state_path),
+        "/cart/share-action" => post_cart_share_action(form, state_path, flash),
+        "/price/set" => post_price_set(form, state_path),
+        "/price/remove" => post_price_remove(form, state_path),
+        _ => Err(ZemealError::InvalidInput(format!("unknown route `{path}`"))),
+    };
+
+    match outcome {
+        Ok(message) => {
+            if !message.is_empty() {
+                flash.notice = Some(message);
+            }
+        }
+        Err(err) => {
+            flash.error = Some(err.to_string());
+        }
+    }
+}
+
+fn post_location_set(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    flash: &mut FlashStore,
+) -> Result<String> {
+    let address = required_field(form, "address")?;
+    let radius_km = parse_f64_or(form, "radius_km", DEFAULT_RADIUS_KM)?;
+    validate_radius_km(radius_km)?;
+
+    let client = build_http_client()?;
+    let pin = nominatim::geocode_address(&client, &address, radius_km)?;
+
+    let mut state = AppState::load(state_path)?;
+    let same_coords = state.location.as_ref().is_some_and(|prev| {
+        (prev.coords.lat - pin.coords.lat).abs() < 0.000_1
+            && (prev.coords.lon - pin.coords.lon).abs() < 0.000_1
+    });
+    let cached = if same_coords {
+        state.stores.clone()
+    } else {
+        Vec::new()
+    };
+
+    let (stores, reports) =
+        discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices, &cached);
+    let count = stores.len();
+    state.location = Some(pin.clone());
+    state.stores = stores;
+    state.last_offers.clear();
+    state.save(state_path)?;
+    flash.reports = reports;
+
+    Ok(format!(
+        "Метка установлена ({}), найдено магазинов в {:.2} км: {count}",
+        pin.display_name, pin.radius_km
+    ))
+}
+
+fn post_location_radius(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    flash: &mut FlashStore,
+) -> Result<String> {
+    let km = parse_f64_or(form, "km", DEFAULT_RADIUS_KM)?;
+    validate_radius_km(km)?;
+
+    let mut state = AppState::load(state_path)?;
+    let mut pin = state.location.clone().ok_or(ZemealError::LocationNotSet)?;
+    pin.radius_km = km;
+
+    let client = build_http_client()?;
+    let (stores, reports) = discover_nearby_stores(
+        &client,
+        &pin,
+        &state.feeds,
+        &state.manual_prices,
+        &state.stores,
+    );
+    let count = stores.len();
+    state.location = Some(pin);
+    state.stores = stores;
+    state.last_offers.clear();
+    state.save(state_path)?;
+    flash.reports = reports;
+
+    Ok(format!("Радиус обновлён до {km:.2} км, магазинов: {count}"))
+}
+
+fn post_location_map_click(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    flash: &mut FlashStore,
+) -> Result<String> {
+    let center_lat = parse_f64_required(form, "center_lat")?;
+    let center_lon = parse_f64_required(form, "center_lon")?;
+    let click_x = parse_f64_required(form, "pt.x")?;
+    let click_y = parse_f64_required(form, "pt.y")?;
+    let radius_km = parse_f64_or(form, "radius_km", DEFAULT_RADIUS_KM)?;
+    let zoom: u8 = required_field(form, "zoom")?
+        .parse()
+        .map_err(|_| ZemealError::InvalidInput("invalid map zoom".to_owned()))?;
+
+    let center = Coordinates::new(center_lat, center_lon)?;
+    let clicked = click_to_coordinates(center, zoom, click_x, click_y)?;
+    let label = format!("Точка на карте ({:.5}, {:.5})", clicked.lat, clicked.lon);
+    let pin = LocationPin::new(label.clone(), label, clicked, radius_km)?;
+
+    let mut state = AppState::load(state_path)?;
+    let client = build_http_client()?;
+    let (stores, reports) =
+        discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices, &[]);
+    let count = stores.len();
+    state.location = Some(pin);
+    state.stores = stores;
+    state.last_offers.clear();
+    state.save(state_path)?;
+    flash.reports = reports;
+
+    Ok(format!(
+        "Метка перенесена на {:.5}, {:.5}; найдено магазинов: {count}",
+        clicked.lat, clicked.lon
+    ))
+}
+
+fn post_location_clear(state_path: &Path) -> Result<String> {
+    let mut state = AppState::load(state_path)?;
+    state.location = None;
+    state.stores.clear();
+    state.last_offers.clear();
+    state.last_query = None;
+    state.save(state_path)?;
+    Ok("Метка и кеш магазинов сброшены".to_owned())
+}
+
+fn post_stores_refresh(state_path: &Path, flash: &mut FlashStore) -> Result<String> {
+    let mut state = AppState::load(state_path)?;
+    let pin = state.location.clone().ok_or(ZemealError::LocationNotSet)?;
+    let client = build_http_client()?;
+    let (stores, reports) = discover_nearby_stores(
+        &client,
+        &pin,
+        &state.feeds,
+        &state.manual_prices,
+        &state.stores,
+    );
+    let count = stores.len();
+    state.stores = stores;
+    state.save(state_path)?;
+    flash.reports = reports;
+    Ok(format!("Список магазинов обновлён: {count}"))
+}
+
+fn post_stores_clear(state_path: &Path) -> Result<String> {
+    let mut state = AppState::load(state_path)?;
+    let count = state.stores.len();
+    state.stores.clear();
+    state.last_offers.clear();
+    state.save(state_path)?;
+    Ok(format!("Очищено магазинов: {count}"))
+}
+
+fn post_products_search(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    flash: &mut FlashStore,
+) -> Result<String> {
+    let query_text = sanitize_text(&required_field(form, "query")?);
+    if query_text.is_empty() {
+        return Err(ZemealError::InvalidInput(
+            "поисковый запрос не должен быть пустым".to_owned(),
+        ));
+    }
+    let sort = match form.get("sort").map(String::as_str) {
+        Some("distance") => OfferSort::Distance,
+        Some("store") => OfferSort::Store,
+        _ => OfferSort::Price,
+    };
+    let store_filter = form
+        .get("store")
+        .map(|val| sanitize_text(val))
+        .filter(|val| !val.is_empty());
+
+    let mut state = AppState::load(state_path)?;
+    let pin = state.location.clone().ok_or(ZemealError::LocationNotSet)?;
+    let client = build_http_client()?;
+
+    if state.stores.is_empty() {
+        let (stores, _rep) =
+            discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices, &[]);
+        state.stores = stores;
+    }
+
+    let query = OfferQuery {
+        text: &query_text,
+        store_filter: store_filter.as_deref(),
+        sort,
+    };
+    let (offers, reports) = aggregate_offers(
+        &client,
+        &pin,
+        &state.stores,
+        &state.feeds,
+        &state.manual_prices,
+        query,
+    );
+    let count = offers.len();
+    state.last_query = Some(query_text.clone());
+    state.last_offers = offers;
+    state.save(state_path)?;
+    flash.reports = reports;
+
+    Ok(format!(
+        "По запросу «{query_text}» найдено предложений: {count}"
+    ))
+}
+
+fn post_cart_add(form: &HashMap<String, String>, state_path: &Path) -> Result<String> {
+    let offer_id = required_field(form, "offer")?;
+    let qty = parse_u32_or(form, "qty", 1)?;
+    let note = form
+        .get("note")
+        .map(|val| sanitize_text(val))
+        .filter(|val| !val.is_empty());
+
+    let mut state = AppState::load(state_path)?;
+    let found = state
+        .last_offers
+        .iter()
+        .find(|entry| entry.offer_id == offer_id)
+        .cloned()
+        .ok_or(ZemealError::OfferNotFound(offer_id))?;
+    let _item_id = state.cart.add_offer(&found, qty, note)?;
+    state.save(state_path)?;
+    Ok(format!("Добавлено в корзину: {}", found.name))
+}
+
+fn post_cart_add_custom(form: &HashMap<String, String>, state_path: &Path) -> Result<String> {
+    let store_id = required_field(form, "store")?;
+    let name = required_field(form, "name")?;
+    let price_raw = required_field(form, "price")?;
+    let qty = parse_u32_or(form, "qty", 1)?;
+    let note = form
+        .get("note")
+        .map(|val| sanitize_text(val))
+        .filter(|val| !val.is_empty());
+
+    let price_kopecks = parse_rubles_to_kopecks(&price_raw)?;
+    let mut state = AppState::load(state_path)?;
+    let store = state
+        .stores
+        .iter()
+        .find(|s| s.id == store_id)
+        .cloned()
+        .ok_or(ZemealError::StoreNotFound(store_id))?;
+    let _id = state
+        .cart
+        .add_custom(&store, &name, price_kopecks, qty, None, note)?;
+    state.save(state_path)?;
+    Ok(format!("Заметка добавлена в корзину: {name}"))
+}
+
+fn post_cart_set_qty(form: &HashMap<String, String>, state_path: &Path) -> Result<String> {
+    let item_id = required_field(form, "item")?;
+    let qty = parse_u32_or(form, "qty", 0)?;
+    let mut state = AppState::load(state_path)?;
+    state.cart.set_quantity(&item_id, qty)?;
+    state.save(state_path)?;
+    Ok(if qty == 0 {
+        "Позиция удалена из корзины".to_owned()
+    } else {
+        format!("Количество обновлено: {qty}")
+    })
+}
+
+fn post_cart_check(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    checked: bool,
+) -> Result<String> {
+    let item_id = required_field(form, "item")?;
+    let mut state = AppState::load(state_path)?;
+    state.cart.set_checked(&item_id, checked)?;
+    state.save(state_path)?;
+    Ok(if checked {
+        "Позиция отмечена как взятая".to_owned()
+    } else {
+        "Отметка снята".to_owned()
+    })
+}
+
+fn post_cart_remove(form: &HashMap<String, String>, state_path: &Path) -> Result<String> {
+    let item_id = required_field(form, "item")?;
+    let mut state = AppState::load(state_path)?;
+    let removed = state.cart.remove_item(&item_id)?;
+    state.save(state_path)?;
+    Ok(format!("Удалено из корзины: {}", removed.product_name))
+}
+
+fn post_cart_clear(state_path: &Path) -> Result<String> {
+    let mut state = AppState::load(state_path)?;
+    let removed = state.cart.clear();
+    state.save(state_path)?;
+    Ok(format!(
+        "Корзина очищена ({removed} поз.). Нажмите «Отменить», чтобы вернуть."
+    ))
+}
+
+fn post_cart_undo(state_path: &Path) -> Result<String> {
+    let mut state = AppState::load(state_path)?;
+    state.cart.undo()?;
+    state.save(state_path)?;
+    Ok("Последнее действие в корзине отменено".to_owned())
+}
+
+fn post_cart_share_action(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    flash: &mut FlashStore,
+) -> Result<String> {
+    let hash = required_field(form, "hash")?;
+    let op = form.get("op").map_or("inspect", String::as_str);
+    let apply_location = form.get("apply_location").is_some_and(|v| v == "1");
+
+    let decoded = decode_cart(&hash)?;
+    if op == "inspect" {
+        flash.inspected_hash = Some(hash);
+        return Ok(format!(
+            "Предпросмотр хеша: {} позиций (текущая корзина не изменена)",
+            decoded.items.len()
+        ));
+    }
+
+    let mode = if op == "merge" {
+        ImportMode::Merge
+    } else {
+        ImportMode::Replace
+    };
+
+    let mut state = AppState::load(state_path)?;
+    let count = state.cart.apply_import(decoded.items, mode);
+    if apply_location && let Some(pin) = decoded.location {
+        state.location = Some(pin);
+    }
+    state.save(state_path)?;
+    Ok(format!(
+        "Импортировано позиций из хеша: {count} (можно откатить кнопкой «Отменить»)"
+    ))
+}
+
+fn post_price_set(form: &HashMap<String, String>, state_path: &Path) -> Result<String> {
+    let store_id = required_field(form, "store")?;
+    let name = sanitize_text(&required_field(form, "name")?);
+    let price_raw = required_field(form, "price")?;
+    if name.is_empty() {
+        return Err(ZemealError::InvalidInput(
+            "название товара не должно быть пустым".to_owned(),
+        ));
+    }
+    let price_kopecks = parse_rubles_to_kopecks(&price_raw)?;
+    let unit = form
+        .get("unit")
+        .map(|val| sanitize_text(val))
+        .filter(|val| !val.is_empty());
+
+    let mut state = AppState::load(state_path)?;
+    if !state.stores.iter().any(|store| store.id == store_id) {
+        return Err(ZemealError::StoreNotFound(store_id));
+    }
+    let id = format!("mp{}", state.manual_prices.len() + 1);
+    state.manual_prices.push(ManualPrice {
+        id,
+        store_id,
+        product_name: name.clone(),
+        unit,
+        barcode: None,
+        price_kopecks,
+        updated_at: Utc::now().to_rfc3339(),
+    });
+    update_store_capabilities(&mut state);
+    state.save(state_path)?;
+    Ok(format!("Локальная цена сохранена: {name}"))
+}
+
+fn post_price_remove(form: &HashMap<String, String>, state_path: &Path) -> Result<String> {
+    let id = required_field(form, "id")?;
+    let mut state = AppState::load(state_path)?;
+    let before = state.manual_prices.len();
+    state.manual_prices.retain(|entry| entry.id != id);
+    if state.manual_prices.len() == before {
+        return Err(ZemealError::ManualPriceNotFound(id));
+    }
+    update_store_capabilities(&mut state);
+    state.save(state_path)?;
+    Ok("Локальная цена удалена".to_owned())
+}
+
+fn update_store_capabilities(state: &mut AppState) {
+    for store in &mut state.stores {
+        if store.source == StoreSource::OsmOverpass {
+            store.capability =
+                if local_feed::store_has_local_catalog(store, &state.feeds, &state.manual_prices) {
+                    CatalogCapability::LocalCatalog
+                } else {
+                    CatalogCapability::DiscoveryOnly
+                };
+        }
+    }
+}
+
+fn is_loopback_origin(request: &Request) -> bool {
+    for header in request.headers() {
+        if header.field.equiv("Origin") {
+            let val = header.value.as_str();
+            return val.starts_with("http://127.0.0.1")
+                || val.starts_with("http://localhost")
+                || val.starts_with("http://[::1]");
+        }
+    }
+    true
+}
+
+fn read_bounded_body(request: &mut Request) -> Result<Vec<u8>> {
+    let mut reader = request.as_reader().take(MAX_POST_BODY_BYTES + 1);
+    let mut buf = Vec::new();
+    let _read = reader.read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_POST_BODY_BYTES {
+        return Err(ZemealError::SharePayloadTooLarge);
+    }
+    Ok(buf)
+}
+
+fn parse_form_pairs(bytes: &[u8]) -> HashMap<String, String> {
+    form_urlencoded::parse(bytes)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+fn required_field(form: &HashMap<String, String>, key: &str) -> Result<String> {
+    form.get(key)
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
+        .ok_or_else(|| ZemealError::InvalidInput(format!("missing field `{key}`")))
+}
+
+fn parse_f64_required(form: &HashMap<String, String>, key: &str) -> Result<f64> {
+    let raw = required_field(form, key)?.replace(',', ".");
+    raw.parse::<f64>()
+        .map_err(|_| ZemealError::InvalidInput(format!("invalid number for `{key}`")))
+}
+
+fn parse_f64_or(form: &HashMap<String, String>, key: &str, default: f64) -> Result<f64> {
+    match form.get(key).map(|val| val.trim()) {
+        None | Some("") => Ok(default),
+        Some(raw) => raw
+            .replace(',', ".")
+            .parse::<f64>()
+            .map_err(|_| ZemealError::InvalidInput(format!("invalid number for `{key}`"))),
+    }
+}
+
+fn parse_u32_or(form: &HashMap<String, String>, key: &str, default: u32) -> Result<u32> {
+    match form.get(key).map(|val| val.trim()) {
+        None | Some("") => Ok(default),
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| ZemealError::InvalidInput(format!("invalid integer for `{key}`"))),
+    }
+}
+
+fn respond_html(request: Request, status: u16, body: String) {
+    let mut response = Response::from_string(body).with_status_code(StatusCode(status));
+    add_header(&mut response, "Content-Type", "text/html; charset=utf-8");
+    add_header(&mut response, "Content-Security-Policy", CSP_HEADER);
+    add_header(&mut response, "X-Content-Type-Options", "nosniff");
+    add_header(
+        &mut response,
+        "Referrer-Policy",
+        "strict-origin-when-cross-origin",
+    );
+    add_header(&mut response, "Cache-Control", "no-store");
+    let _res = request.respond(response);
+}
+
+fn respond_text(request: Request, status: u16, body: &str) {
+    let mut response = Response::from_string(body).with_status_code(StatusCode(status));
+    add_header(&mut response, "Content-Type", "text/plain; charset=utf-8");
+    add_header(&mut response, "X-Content-Type-Options", "nosniff");
+    let _res = request.respond(response);
+}
+
+fn respond_redirect(request: Request, location: &str) {
+    let mut response = Response::empty(StatusCode(303));
+    add_header(&mut response, "Location", location);
+    add_header(&mut response, "Cache-Control", "no-store");
+    let _res = request.respond(response);
+}
+
+fn add_header<R: Read>(response: &mut Response<R>, name: &str, value: &str) {
+    if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+        response.add_header(header);
+    }
+}
