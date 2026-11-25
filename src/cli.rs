@@ -31,6 +31,7 @@ pub enum OutputFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SortArg {
     Price,
+    PriceDesc,
     Distance,
     Store,
 }
@@ -39,6 +40,7 @@ impl From<SortArg> for OfferSort {
     fn from(value: SortArg) -> Self {
         match value {
             SortArg::Price => Self::Price,
+            SortArg::PriceDesc => Self::PriceDesc,
             SortArg::Distance => Self::Distance,
             SortArg::Store => Self::Store,
         }

@@ -525,8 +525,11 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     assert!(html_all.contains("data-partial=\"workspace\""));
     assert!(html_all.contains("<select class=\"w-cat\" name=\"category\""));
     assert!(html_all.contains("<select class=\"w-store\" name=\"store\""));
-    assert!(html_all.contains("offer_store=lenta%3A2337"));
-    assert!(html_all.contains("offer_category=dairy"));
+    assert!(!html_all.contains("<select class=\"w-sort\""));
+    assert!(html_all.contains("class=\"sort-switch\""));
+    assert!(html_all.contains("sort=price_desc"));
+    assert!(!html_all.contains("offer_store=lenta%3A2337"));
+    assert!(!html_all.contains("offer_category=dairy"));
     assert!(html_all.contains("44.79 RUB/кг"));
     assert!(!html_all.contains("Экономия"));
     assert!(!html_all.contains("Осталось"));
@@ -550,7 +553,9 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     assert!(cart_slice.contains("class=\"cat-group\""));
     assert!(cart_slice.contains("Молочка и яйца"));
     assert!(cart_slice.contains("Овощи и фрукты"));
-    assert!(cart_slice.contains("cart_store=lenta%3A2337"));
+    assert!(cart_slice.contains("<select class=\"cart-store-select\" name=\"cart_store\""));
+    assert!(cart_slice.contains("value=\"lenta:2337\""));
+    assert!(!cart_slice.contains("cart-store-chips"));
     assert!(cart_slice.contains("class=\"cart-stepper\""));
     assert!(cart_slice.contains("class=\"cart-del\""));
     assert!(!cart_slice.contains("cart_category="));
@@ -692,6 +697,34 @@ fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Resul
     Ok(())
 }
 
+fn build_paginated_offers(count: usize) -> Vec<ProductOffer> {
+    (1..=count)
+        .map(|idx| {
+            let price = 1000 + u64::try_from(idx).unwrap_or(0) * 100;
+            ProductOffer {
+                offer_id: format!("o{idx}"),
+                store_id: "lenta:2337".to_owned(),
+                store_name: "Гипер Лента (ТК363)".to_owned(),
+                store_address: "бульвар Новаторов, 45".to_owned(),
+                store_distance_km: 0.32,
+                product_id: format!("lenta-sku:{idx}"),
+                name: format!("Товар тестовый #{idx}"),
+                unit: None,
+                barcode: None,
+                price_kopecks: price,
+                regular_price_kopecks: Some(price + 300),
+                discount_percent: Some(23),
+                stock: None,
+                url: None,
+                image_url: None,
+                category: Some(ProductCategory::Grocery),
+                is_weight: false,
+                source: "lenta-mcp:locc".to_owned(),
+            }
+        })
+        .collect()
+}
+
 #[test]
 fn web_render_pagination_50_hides_empty_stores_and_cleans_ui() -> Result<()> {
     let pin = sample_test_pin()?;
@@ -712,34 +745,10 @@ fn web_render_pagination_50_hides_empty_stores_and_cleans_ui() -> Result<()> {
         capability: CatalogCapability::DiscoveryOnly,
     });
 
-    let mut offers = Vec::with_capacity(OFFERS_PAGE_SIZE + 5);
-    for idx in 1..=(OFFERS_PAGE_SIZE + 5) {
-        offers.push(ProductOffer {
-            offer_id: format!("o{idx}"),
-            store_id: "lenta:2337".to_owned(),
-            store_name: "Гипер Лента (ТК363)".to_owned(),
-            store_address: "бульвар Новаторов, 45".to_owned(),
-            store_distance_km: 0.32,
-            product_id: format!("lenta-sku:{idx}"),
-            name: format!("Товар тестовый #{idx}"),
-            unit: None,
-            barcode: None,
-            price_kopecks: 9999,
-            regular_price_kopecks: Some(12999),
-            discount_percent: Some(23),
-            stock: None,
-            url: None,
-            image_url: None,
-            category: Some(ProductCategory::Grocery),
-            is_weight: false,
-            source: "lenta-mcp:locc".to_owned(),
-        });
-    }
-
     let state = AppState {
         location: Some(pin.clone()),
         stores: stores.clone(),
-        last_offers: offers,
+        last_offers: build_paginated_offers(OFFERS_PAGE_SIZE + 5),
         ..AppState::default()
     };
     let ctx_p1 = ViewContext {
@@ -776,18 +785,39 @@ fn web_render_pagination_50_hides_empty_stores_and_cleans_ui() -> Result<()> {
     );
     assert!(!offers_p1.contains("<th>Км</th>"));
     assert!(!offers_p1.contains("td-dist"));
+    assert!(!offers_p1.contains("+ В корзину"));
+    assert!(offers_p1.contains("class=\"btn btn-primary btn-cart-add\""));
+    assert!(offers_p1.contains("class=\"cart-ico\""));
     assert!(offers_p1.contains("class=\"disc-badge\""));
+    assert!(html_p1.contains("id=\"offers-top\""));
+    assert!(html_p1.contains("data-scroll-target=\"offers-top\""));
     assert!(html_p1.contains("1–50 из 55"));
     assert!(html_p1.contains("page=2"));
     assert!(html_p1.contains("Товар тестовый #50"));
     assert!(!html_p1.contains("Товар тестовый #51"));
 
-    let ctx_p2 = ViewContext { page: 2, ..ctx_p1 };
+    let ctx_p2 = ViewContext {
+        page: 2,
+        ..ctx_p1.clone()
+    };
     let html_p2 = render_page(&state, &ctx_p2);
     assert!(html_p2.contains("51–55 из 55"));
     assert!(html_p2.contains("Товар тестовый #51"));
     assert!(html_p2.contains("Товар тестовый #55"));
     assert!(!html_p2.contains("Товар тестовый #50"));
+
+    let ctx_desc = ViewContext {
+        selected_sort: "price_desc".to_owned(),
+        ..ctx_p1
+    };
+    let html_desc = render_page(&state, &ctx_desc);
+    let desc_offers = extract_section(
+        &html_desc,
+        "<table class=\"data-table offers-table\">",
+        "</table>",
+    );
+    assert!(desc_offers.contains("Товар тестовый #55"));
+    assert!(!desc_offers.contains("Товар тестовый #1<"));
 
     let svg = render_overlay_svg(camera, Some(&pin), &stores);
     assert!(!svg.contains("#475569"));

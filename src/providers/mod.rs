@@ -25,6 +25,7 @@ const HTTP_TIMEOUT_SECS: u64 = 25;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfferSort {
     Price,
+    PriceDesc,
     Distance,
     Store,
 }
@@ -424,6 +425,13 @@ pub fn finalize_offers(offers: &mut [ProductOffer], sort: OfferSort) {
         OfferSort::Price => offers.sort_by(|left, right| {
             left.price_kopecks
                 .cmp(&right.price_kopecks)
+                .then_with(|| left.store_distance_km.total_cmp(&right.store_distance_km))
+                .then_with(|| left.name.cmp(&right.name))
+        }),
+        OfferSort::PriceDesc => offers.sort_by(|left, right| {
+            right
+                .price_kopecks
+                .cmp(&left.price_kopecks)
                 .then_with(|| left.store_distance_km.total_cmp(&right.store_distance_km))
                 .then_with(|| left.name.cmp(&right.name))
         }),

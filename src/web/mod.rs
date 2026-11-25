@@ -207,11 +207,15 @@ fn serve_index(
         .and_then(|val| val.trim().parse::<usize>().ok())
         .filter(|val| *val >= 1)
         .unwrap_or(1);
-    let selected_sort = if session.selected_sort.is_empty() {
-        "price".to_owned()
+    let selected_sort = if query
+        .get("sort")
+        .is_some_and(|val| val.trim() == "price_desc")
+    {
+        "price_desc".to_owned()
     } else {
-        session.selected_sort.clone()
+        "price".to_owned()
     };
+    session.selected_sort.clone_from(&selected_sort);
 
     let ctx = ViewContext {
         camera,
@@ -352,6 +356,11 @@ fn build_safe_redirect(path: &str, form: &HashMap<String, String>, is_partial: b
         if is_safe_store_id(trimmed) {
             pairs.push(("cart_store", trimmed.to_owned()));
         }
+    }
+    if let Some(raw_sort) = form.get("return_sort").map(|val| val.trim())
+        && raw_sort == "price_desc"
+    {
+        pairs.push(("sort", "price_desc".to_owned()));
     }
     if !path.starts_with("/products/")
         && let Some(page_num) = form
@@ -640,6 +649,7 @@ fn post_products_search(
     };
     let sort_raw = form.get("sort").map_or("price", String::as_str);
     let sort = match sort_raw {
+        "price_desc" => OfferSort::PriceDesc,
         "distance" => OfferSort::Distance,
         "store" => OfferSort::Store,
         _ => OfferSort::Price,
@@ -1007,7 +1017,16 @@ fn add_header<R: Read>(response: &mut Response<R>, name: &str, value: &str) {
 }
 
 const APP_JS: &str = r"(() => {
-  const swapFrom = async (url, init, scope) => {
+  const syncQtyWidth = (el) => {
+    const len = Math.max(1, String(el.value || '1').length);
+    el.style.width = `calc(${len}ch + 18px)`;
+  };
+
+  const syncAllQtyInputs = () => {
+    document.querySelectorAll('input.w-qty').forEach(syncQtyWidth);
+  };
+
+  const swapFrom = async (url, init, scope, scrollTargetId) => {
     const sx = window.scrollX;
     const sy = window.scrollY;
     const resp = await fetch(url, init);
@@ -1032,12 +1051,42 @@ const APP_JS: &str = r"(() => {
     const nextDock = doc.getElementById('mobile-dock');
     const curDock = document.getElementById('mobile-dock');
     if (nextDock && curDock) curDock.replaceWith(document.importNode(nextDock, true));
+    syncAllQtyInputs();
     if (resp.url) {
       window.history.replaceState(null, '', resp.url);
+    }
+    if (scrollTargetId) {
+      const target = document.getElementById(scrollTargetId);
+      if (target) {
+        target.scrollIntoView({ behavior: 'auto', block: 'start' });
+        requestAnimationFrame(() => {
+          const el = document.getElementById(scrollTargetId);
+          if (el) el.scrollIntoView({ behavior: 'auto', block: 'start' });
+        });
+        return;
+      }
     }
     window.scrollTo(sx, sy);
     requestAnimationFrame(() => window.scrollTo(sx, sy));
   };
+
+  syncAllQtyInputs();
+
+  document.addEventListener('input', (event) => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement && target.classList.contains('w-qty')) {
+      syncQtyWidth(target);
+    }
+  });
+
+  document.addEventListener('change', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const select = target.closest('select[data-autosubmit]');
+    if (select && select.form) {
+      select.form.requestSubmit();
+    }
+  });
 
   document.addEventListener('click', (event) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -1047,7 +1096,8 @@ const APP_JS: &str = r"(() => {
     if (!href) return;
     event.preventDefault();
     const scope = link.dataset.partial || 'workspace';
-    swapFrom(href, { method: 'GET', headers: { 'X-Zemeal-Partial': '1' } }, scope).catch(() => {
+    const scrollTarget = link.dataset.scrollTarget || '';
+    swapFrom(href, { method: 'GET', headers: { 'X-Zemeal-Partial': '1' } }, scope, scrollTarget).catch(() => {
       window.location.assign(href);
     });
   });
@@ -1087,7 +1137,7 @@ const APP_JS: &str = r"(() => {
         body: params.toString(),
       };
     }
-    swapFrom(reqUrl, init, scope).catch(() => {
+    swapFrom(reqUrl, init, scope, '').catch(() => {
       form.removeAttribute('aria-busy');
       if (submitter) submitter.disabled = false;
       form.submit();
