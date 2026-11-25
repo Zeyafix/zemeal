@@ -193,6 +193,11 @@ fn serve_index(
         .get("offer_category")
         .and_then(|raw| ProductCategory::parse_slug(raw))
         .map_or_else(String::new, |cat| cat.slug().to_owned());
+    let cart_store_filter = query
+        .get("cart_store")
+        .map(|val| val.trim().to_owned())
+        .filter(|val| is_safe_store_id(val))
+        .unwrap_or_default();
     let selected_sort = if session.selected_sort.is_empty() {
         "price".to_owned()
     } else {
@@ -208,6 +213,7 @@ fn serve_index(
         category_filter,
         offer_store_filter,
         offer_category_filter,
+        cart_store_filter,
         selected_sort,
         brand_filter: query.get("brand").cloned().unwrap_or_default(),
         catalog_only: query.get("catalog_only").is_some_and(|v| v == "1"),
@@ -311,15 +317,18 @@ fn dispatch_post(
     build_safe_redirect(path, form, is_partial)
 }
 
+fn is_safe_store_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == ':' || ch == '-' || ch == '_')
+}
+
 fn build_safe_redirect(path: &str, form: &HashMap<String, String>, is_partial: bool) -> String {
     let mut pairs: Vec<(&str, String)> = Vec::new();
     if let Some(raw_store) = form.get("return_offer_store") {
         let trimmed = raw_store.trim();
-        if !trimmed.is_empty()
-            && trimmed
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == ':' || ch == '-' || ch == '_')
-        {
+        if is_safe_store_id(trimmed) {
             pairs.push(("offer_store", trimmed.to_owned()));
         }
     }
@@ -328,6 +337,12 @@ fn build_safe_redirect(path: &str, form: &HashMap<String, String>, is_partial: b
         .and_then(|raw| ProductCategory::parse_slug(raw))
     {
         pairs.push(("offer_category", cat.slug().to_owned()));
+    }
+    if let Some(raw_cart_store) = form.get("return_cart_store") {
+        let trimmed = raw_cart_store.trim();
+        if is_safe_store_id(trimmed) {
+            pairs.push(("cart_store", trimmed.to_owned()));
+        }
     }
 
     let mut url = if pairs.is_empty() {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::cart::{CartItem, CartSummary};
@@ -24,6 +25,7 @@ pub struct ViewContext {
     pub category_filter: String,
     pub offer_store_filter: String,
     pub offer_category_filter: String,
+    pub cart_store_filter: String,
     pub selected_sort: String,
     pub brand_filter: String,
     pub catalog_only: bool,
@@ -76,7 +78,7 @@ pub fn render_page(state: &AppState, ctx: &ViewContext) -> String {
     html.push_str("</section>");
 
     html.push_str("<aside class=\"col-side\">");
-    render_cart_card(&mut html, state, &summary, ctx);
+    render_cart_card(&mut html, state, ctx);
     render_share_card(&mut html, share_hash.as_deref(), ctx);
     html.push_str("</aside>");
     html.push_str("</main></div>");
@@ -312,9 +314,11 @@ fn render_products_card(html: &mut String, state: &AppState, ctx: &ViewContext) 
             <input type=\"hidden\" name=\"query\" value=\"{sample}\">\
             <input type=\"hidden\" name=\"store\" value=\"{}\">\
             <input type=\"hidden\" name=\"sort\" value=\"{}\">\
+            <input type=\"hidden\" name=\"return_cart_store\" value=\"{}\">\
             <button class=\"btn btn-ghost\" type=\"submit\">{sample}</button></form>",
             escape_html(&ctx.store_filter),
-            escape_html(&ctx.selected_sort)
+            escape_html(&ctx.selected_sort),
+            escape_html(&ctx.cart_store_filter)
         );
     }
     html.push_str("</div></div>");
@@ -338,9 +342,11 @@ fn render_products_card(html: &mut String, state: &AppState, ctx: &ViewContext) 
     let _res = write!(
         html,
         "<form data-partial=\"workspace\" class=\"row mb-12 search-form\" method=\"post\" action=\"/products/search\">\
+        <input type=\"hidden\" name=\"return_cart_store\" value=\"{}\">\
         <input class=\"grow\" type=\"text\" name=\"query\" value=\"{}\" placeholder=\"Поиск товара\" aria-label=\"Поиск товара\">\
         <select class=\"w-cat\" name=\"category\" aria-label=\"Категория\">\
         <option value=\"\">Все категории</option>",
+        escape_html(&ctx.cart_store_filter),
         escape_html(last_q)
     );
     render_category_options(html, &ctx.category_filter);
@@ -413,13 +419,21 @@ fn render_store_filter_options(html: &mut String, stores: &[Store], selected_sto
     }
 }
 
-fn build_filter_url(offer_store: &str, offer_category: &str, anchor: &str) -> String {
+fn build_filter_url(
+    offer_store: &str,
+    offer_category: &str,
+    cart_store: &str,
+    anchor: &str,
+) -> String {
     let mut serializer = form_urlencoded::Serializer::new(String::new());
     if !offer_store.is_empty() {
         let _ = serializer.append_pair("offer_store", offer_store);
     }
     if !offer_category.is_empty() {
         let _ = serializer.append_pair("offer_category", offer_category);
+    }
+    if !cart_store.is_empty() {
+        let _ = serializer.append_pair("cart_store", cart_store);
     }
     let encoded = serializer.finish();
     let mut url = if encoded.is_empty() {
@@ -438,9 +452,11 @@ fn render_hidden_return_filters(html: &mut String, ctx: &ViewContext) {
     let _res = write!(
         html,
         "<input type=\"hidden\" name=\"return_offer_store\" value=\"{}\">\
-        <input type=\"hidden\" name=\"return_offer_category\" value=\"{}\">",
+        <input type=\"hidden\" name=\"return_offer_category\" value=\"{}\">\
+        <input type=\"hidden\" name=\"return_cart_store\" value=\"{}\">",
         escape_html(&ctx.offer_store_filter),
-        escape_html(&ctx.offer_category_filter)
+        escape_html(&ctx.offer_category_filter),
+        escape_html(&ctx.cart_store_filter)
     );
 }
 
@@ -458,7 +474,12 @@ fn render_offer_store_chips(
     } else {
         "btn btn-ghost"
     };
-    let all_href = build_filter_url("", &ctx.offer_category_filter, "products");
+    let all_href = build_filter_url(
+        "",
+        &ctx.offer_category_filter,
+        &ctx.cart_store_filter,
+        "products",
+    );
     let _res = write!(
         html,
         "<div class=\"filter-row\"><a data-partial=\"workspace\" class=\"{all_cls}\" href=\"{}\">Все магазины ({total_offers})</a>",
@@ -470,7 +491,12 @@ fn render_offer_store_chips(
         } else {
             "btn btn-ghost"
         };
-        let href = build_filter_url(&row.store_id, &ctx.offer_category_filter, "products");
+        let href = build_filter_url(
+            &row.store_id,
+            &ctx.offer_category_filter,
+            &ctx.cart_store_filter,
+            "products",
+        );
         let _res = write!(
             html,
             "<a data-partial=\"workspace\" class=\"{cls}\" href=\"{}\">{} ({})</a>",
@@ -501,7 +527,12 @@ fn render_offer_category_chips(html: &mut String, offers: &[ProductOffer], ctx: 
     } else {
         "btn btn-ghost"
     };
-    let all_href = build_filter_url(&ctx.offer_store_filter, "", "products");
+    let all_href = build_filter_url(
+        &ctx.offer_store_filter,
+        "",
+        &ctx.cart_store_filter,
+        "products",
+    );
     let _res = write!(
         html,
         "<div class=\"filter-row mb-12\"><a data-partial=\"workspace\" class=\"{all_cls}\" href=\"{}\">Все категории ({})</a>",
@@ -514,7 +545,12 @@ fn render_offer_category_chips(html: &mut String, offers: &[ProductOffer], ctx: 
         } else {
             "btn btn-ghost"
         };
-        let href = build_filter_url(&ctx.offer_store_filter, cat.slug(), "products");
+        let href = build_filter_url(
+            &ctx.offer_store_filter,
+            cat.slug(),
+            &ctx.cart_store_filter,
+            "products",
+        );
         let _res = write!(
             html,
             "<a data-partial=\"workspace\" class=\"{cls}\" href=\"{}\">{} ({count})</a>",
@@ -573,7 +609,7 @@ fn render_offers_table(html: &mut String, offers: &[ProductOffer], ctx: &ViewCon
         .collect();
 
     if visible.is_empty() {
-        let reset_href = build_filter_url("", "", "products");
+        let reset_href = build_filter_url("", "", &ctx.cart_store_filter, "products");
         let _res = write!(
             html,
             "<div class=\"row\"><span class=\"muted\">Нет товаров по выбранным фильтрам</span>\
@@ -680,6 +716,7 @@ fn render_stores_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
     let reset_href = build_filter_url(
         &ctx.offer_store_filter,
         &ctx.offer_category_filter,
+        &ctx.cart_store_filter,
         "stores",
     );
     let _res = write!(
@@ -687,6 +724,7 @@ fn render_stores_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
         "<form data-partial=\"workspace\" class=\"row mb-12 stores-filter-form\" method=\"get\" action=\"/\">\
         <input type=\"hidden\" name=\"offer_store\" value=\"{}\">\
         <input type=\"hidden\" name=\"offer_category\" value=\"{}\">\
+        <input type=\"hidden\" name=\"cart_store\" value=\"{}\">\
         <input class=\"grow\" type=\"text\" name=\"brand\" value=\"{}\" placeholder=\"Фильтр магазинов\" aria-label=\"Фильтр магазинов\">\
         <label class=\"check-label\"><input type=\"checkbox\" name=\"catalog_only\" value=\"1\"{checked_attr}><span>С каталогом</span></label>\
         <button class=\"btn btn-ghost\" type=\"submit\">Применить</button>\
@@ -694,6 +732,7 @@ fn render_stores_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
         </form>",
         escape_html(&ctx.offer_store_filter),
         escape_html(&ctx.offer_category_filter),
+        escape_html(&ctx.cart_store_filter),
         escape_html(&ctx.brand_filter),
         escape_html(&reset_href)
     );
@@ -807,39 +846,123 @@ fn render_manual_prices_list(html: &mut String, prices: &[ManualPrice], ctx: &Vi
     html.push_str("</ul>");
 }
 
-fn render_cart_card(html: &mut String, state: &AppState, summary: &CartSummary, ctx: &ViewContext) {
+fn render_cart_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
     html.push_str("<div id=\"cart\" class=\"card\">");
     html.push_str("<div class=\"card-head\"><h2>Корзина</h2><div class=\"group\">");
     if !state.cart.items.is_empty() {
-        html.push_str("<form data-partial=\"workspace\" method=\"post\" action=\"/cart/clear\">");
-        render_hidden_return_filters(html, ctx);
-        html.push_str("<button class=\"btn btn-danger\" type=\"submit\">Очистить</button></form>");
+        let _res = write!(
+            html,
+            "<form data-partial=\"workspace\" method=\"post\" action=\"/cart/clear\">\
+            <input type=\"hidden\" name=\"return_offer_store\" value=\"{}\">\
+            <input type=\"hidden\" name=\"return_offer_category\" value=\"{}\">\
+            <button class=\"btn btn-danger\" type=\"submit\">Очистить</button></form>",
+            escape_html(&ctx.offer_store_filter),
+            escape_html(&ctx.offer_category_filter)
+        );
     }
     html.push_str("</div></div>");
+
+    let visible_items: Vec<&CartItem> = state
+        .cart
+        .items
+        .iter()
+        .filter(|item| ctx.cart_store_filter.is_empty() || item.store_id == ctx.cart_store_filter)
+        .collect();
+    let total_kopecks = visible_items.iter().fold(0u64, |acc, item| {
+        acc.saturating_add(item.line_total_kopecks())
+    });
+    let checked_count = visible_items.iter().filter(|item| item.checked).count();
 
     let _res = write!(
         html,
         "<div class=\"kpi-grid\">\
         <div class=\"kpi\"><span>Итого</span><strong>{}</strong></div>\
-        <div class=\"kpi\"><span>Взято</span><strong>{}/{}</strong></div>\
+        <div class=\"kpi\"><span>Взято</span><strong>{checked_count}/{}</strong></div>\
         </div>",
-        escape_html(&format_kopecks(summary.total_kopecks)),
-        summary.checked_count,
-        summary.item_count
+        escape_html(&format_kopecks(total_kopecks)),
+        visible_items.len()
     );
 
-    render_cart_category_groups(html, &state.cart.items, ctx);
+    render_cart_store_chips(html, &state.cart.items, ctx);
+
+    if visible_items.is_empty() && !ctx.cart_store_filter.is_empty() {
+        let reset_href = build_filter_url(
+            &ctx.offer_store_filter,
+            &ctx.offer_category_filter,
+            "",
+            "cart",
+        );
+        let _res = write!(
+            html,
+            "<div class=\"row mb-12\"><span class=\"muted\">Нет товаров этого магазина</span>\
+            <a data-partial=\"workspace\" class=\"btn btn-ghost\" href=\"{}\">Все</a></div>",
+            escape_html(&reset_href)
+        );
+    } else {
+        render_cart_category_groups(html, &visible_items, ctx);
+    }
+
     render_cart_custom_add(html, state, ctx);
     html.push_str("</div>");
 }
 
-fn render_cart_category_groups(html: &mut String, items: &[CartItem], ctx: &ViewContext) {
+fn render_cart_store_chips(html: &mut String, items: &[CartItem], ctx: &ViewContext) {
+    if items.is_empty() && ctx.cart_store_filter.is_empty() {
+        return;
+    }
+    let mut stores: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for item in items {
+        *stores
+            .entry((item.store_name.as_str(), item.store_id.as_str()))
+            .or_insert(0) += 1;
+    }
+    let all_cls = if ctx.cart_store_filter.is_empty() {
+        "btn btn-primary cart-chip"
+    } else {
+        "btn btn-ghost cart-chip"
+    };
+    let all_href = build_filter_url(
+        &ctx.offer_store_filter,
+        &ctx.offer_category_filter,
+        "",
+        "cart",
+    );
+    let _res = write!(
+        html,
+        "<div class=\"filter-row cart-store-chips\"><a data-partial=\"workspace\" class=\"{all_cls}\" href=\"{}\">Все ({})</a>",
+        escape_html(&all_href),
+        items.len()
+    );
+    for ((store_name, store_id), count) in stores {
+        let cls = if store_id == ctx.cart_store_filter {
+            "btn btn-primary cart-chip"
+        } else {
+            "btn btn-ghost cart-chip"
+        };
+        let href = build_filter_url(
+            &ctx.offer_store_filter,
+            &ctx.offer_category_filter,
+            store_id,
+            "cart",
+        );
+        let _res = write!(
+            html,
+            "<a data-partial=\"workspace\" class=\"{cls}\" href=\"{}\">{} ({count})</a>",
+            escape_html(&href),
+            escape_html(store_name)
+        );
+    }
+    html.push_str("</div>");
+}
+
+fn render_cart_category_groups(html: &mut String, items: &[&CartItem], ctx: &ViewContext) {
     if items.is_empty() {
         return;
     }
     for cat in ProductCategory::ALL {
         let group_items: Vec<&CartItem> = items
             .iter()
+            .copied()
             .filter(|item| item.effective_category() == cat)
             .collect();
         if group_items.is_empty() {
@@ -880,11 +1003,27 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
     } else {
         item.quantity.to_string()
     };
+    let store_html = if ctx.cart_store_filter.is_empty() {
+        format!(
+            "<div class=\"cart-item-store\">{}</div>",
+            escape_html(&item.store_name)
+        )
+    } else {
+        String::new()
+    };
+    let unit_price_html = if item.quantity > 1 || item.is_weight {
+        format!(
+            "<span class=\"cart-unit-price\">({})</span>",
+            escape_html(&format_price_label(item.price_kopecks, item.is_weight))
+        )
+    } else {
+        String::new()
+    };
 
     let _res = write!(
         html,
         "<li class=\"{item_cls}\">\
-        <form data-partial=\"workspace\" method=\"post\" action=\"{toggle_action}\">\
+        <form class=\"cart-check-form\" data-partial=\"workspace\" method=\"post\" action=\"{toggle_action}\">\
         <input type=\"hidden\" name=\"item\" value=\"{}\">",
         escape_html(&item.id)
     );
@@ -892,23 +1031,32 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
     let _res = write!(
         html,
         "<button class=\"check-btn\" type=\"submit\" aria-label=\"Отметить\">{check_mark}</button></form>\
-        <div class=\"cart-item-body\"><div class=\"cart-item-title\">{}</div>\
-        <div class=\"muted\">{}</div>\
-        <div class=\"muted\">{} · <strong>{}</strong></div></div>\
-        <div class=\"cart-item-actions\">\
+        <div class=\"cart-item-main\">\
+        <div class=\"cart-item-top\">\
+        <div class=\"cart-item-info\"><div class=\"cart-item-title\">{}</div>{store_html}</div>\
+        <form class=\"cart-del-form\" data-partial=\"workspace\" method=\"post\" action=\"/cart/remove\">\
+        <input type=\"hidden\" name=\"item\" value=\"{}\">",
+        escape_html(&item.product_name),
+        escape_html(&item.id)
+    );
+    render_hidden_return_filters(html, ctx);
+    let _res = write!(
+        html,
+        "<button class=\"cart-del\" type=\"submit\" aria-label=\"Удалить\">✕</button></form>\
+        </div>\
+        <div class=\"cart-item-bottom\">\
+        <div class=\"cart-item-price\"><strong>{}</strong>{unit_price_html}</div>\
+        <div class=\"cart-stepper\">\
         <form data-partial=\"workspace\" method=\"post\" action=\"/cart/set-qty\">\
         <input type=\"hidden\" name=\"item\" value=\"{}\">\
         <input type=\"hidden\" name=\"qty\" value=\"{dec_qty}\">",
-        escape_html(&item.product_name),
-        escape_html(&item.store_name),
-        escape_html(&format_price_label(item.price_kopecks, item.is_weight)),
         escape_html(&format_kopecks(item.line_total_kopecks())),
         escape_html(&item.id)
     );
     render_hidden_return_filters(html, ctx);
     let _res = write!(
         html,
-        "<button class=\"btn btn-ghost btn-sq\" type=\"submit\">−</button></form>\
+        "<button class=\"step-btn\" type=\"submit\" aria-label=\"Уменьшить\">−</button></form>\
         <span class=\"cart-qty\">{qty_display}</span>\
         <form data-partial=\"workspace\" method=\"post\" action=\"/cart/set-qty\">\
         <input type=\"hidden\" name=\"item\" value=\"{}\">\
@@ -916,15 +1064,7 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
         escape_html(&item.id)
     );
     render_hidden_return_filters(html, ctx);
-    let _res = write!(
-        html,
-        "<button class=\"btn btn-ghost btn-sq\" type=\"submit\">+</button></form>\
-        <form data-partial=\"workspace\" method=\"post\" action=\"/cart/remove\">\
-        <input type=\"hidden\" name=\"item\" value=\"{}\">",
-        escape_html(&item.id)
-    );
-    render_hidden_return_filters(html, ctx);
-    html.push_str("<button class=\"btn btn-ghost btn-sq\" type=\"submit\" aria-label=\"Удалить\">✕</button></form></div></li>");
+    html.push_str("<button class=\"step-btn\" type=\"submit\" aria-label=\"Увеличить\">+</button></form></div></div></div></li>");
 }
 
 fn render_cart_custom_add(html: &mut String, state: &AppState, ctx: &ViewContext) {
@@ -1014,7 +1154,12 @@ fn render_inspected_preview(
     let total_kopecks = decoded.items.iter().fold(0u64, |acc, item| {
         acc.saturating_add(item.line_total_kopecks())
     });
-    let close_href = build_filter_url(&ctx.offer_store_filter, &ctx.offer_category_filter, "share");
+    let close_href = build_filter_url(
+        &ctx.offer_store_filter,
+        &ctx.offer_category_filter,
+        &ctx.cart_store_filter,
+        "share",
+    );
     let _res = write!(
         html,
         "<div class=\"preview-box\"><div class=\"card-head\"><strong>Предпросмотр: {}</strong>\
@@ -1134,21 +1279,37 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 .col-thumb{width:68px;padding-right:4px}\
 .prod-thumb{display:block;width:56px;height:56px;object-fit:contain;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:2px}\
 .prod-thumb-empty{background:#f8fafc}\
-.kpi-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:12px}\
-.kpi{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;align-items:baseline}\
-.kpi span{color:#64748b;font-size:14px}\
-.kpi strong{font-size:1.05rem;white-space:nowrap}\
-.cat-group{border:1px solid #e2e8f0;border-radius:10px;padding:12px;margin-bottom:10px;background:#fcfdff}\
-.cat-group-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}\
-.cart-list,.compact-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}\
-.cart-item{display:flex;gap:10px;align-items:center;padding:8px;border-radius:8px;background:#fff;border:1px solid #f1f5f9}\
-.cart-item.is-checked{opacity:.6}\
+.kpi-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px}\
+.kpi{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;display:flex;justify-content:space-between;align-items:baseline}\
+.kpi span{color:#64748b;font-size:13px}\
+.kpi strong{font-size:1rem;white-space:nowrap}\
+.cart-store-chips{margin-bottom:10px}\
+.cart-chip{padding:5px 10px;font-size:13px;min-height:30px}\
+.cat-group{border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;margin-bottom:8px;background:#fcfdff}\
+.cat-group-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;font-size:14px}\
+.cart-list{list-style:none;margin:0;padding:0}\
+.compact-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}\
+.cart-item{display:flex;gap:8px;align-items:flex-start;padding:7px 0;border-top:1px solid #f1f5f9}\
+.cart-item:first-child{border-top:0;padding-top:4px}\
+.cart-item:last-child{padding-bottom:2px}\
+.cart-item.is-checked{opacity:.55}\
 .cart-item.is-checked .cart-item-title{text-decoration:line-through}\
-.cart-item-body{flex:1;min-width:0;overflow-wrap:anywhere}\
-.cart-item-title{font-weight:600}\
-.cart-item-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}\
-.cart-qty{min-width:28px;text-align:center;font-weight:700;font-size:14px;color:#0f172a;padding:0 2px;white-space:nowrap}\
-.check-btn{width:28px;height:28px;border-radius:6px;border:1px solid #94a3b8;background:#fff;cursor:pointer;font-weight:700;color:#059669;padding:0;font-size:15px;flex-shrink:0}\
+.cart-check-form,.cart-del-form,.cart-stepper form{margin:0}\
+.check-btn{width:26px;height:26px;margin-top:1px;border-radius:6px;border:1px solid #94a3b8;background:#fff;cursor:pointer;font-weight:700;color:#059669;padding:0;font-size:14px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}\
+.cart-item-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}\
+.cart-item-top{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}\
+.cart-item-info{min-width:0;flex:1}\
+.cart-item-title{font-weight:600;font-size:14px;line-height:1.3;overflow-wrap:anywhere}\
+.cart-item-store{font-size:12px;color:#64748b;line-height:1.25;margin-top:1px}\
+.cart-del{width:26px;height:26px;border:0;border-radius:6px;background:transparent;color:#94a3b8;cursor:pointer;font-size:14px;padding:0;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}\
+.cart-del:hover{background:#fef2f2;color:#b91c1c}\
+.cart-item-bottom{display:flex;align-items:center;justify-content:space-between;gap:8px}\
+.cart-item-price{font-size:14px;color:#0f172a;white-space:nowrap}\
+.cart-unit-price{font-size:12px;color:#64748b;margin-left:4px}\
+.cart-stepper{display:inline-flex;align-items:center;border:1px solid #cbd5e1;border-radius:8px;background:#fff;overflow:hidden;flex-shrink:0}\
+.step-btn{width:28px;height:28px;border:0;background:#f8fafc;color:#0f172a;font:inherit;font-size:15px;font-weight:700;cursor:pointer;padding:0;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}\
+.step-btn:hover{background:#e2e8f0}\
+.cart-qty{min-width:28px;text-align:center;font-weight:700;font-size:13px;color:#0f172a;padding:0 5px;white-space:nowrap;border-left:1px solid #e2e8f0;border-right:1px solid #e2e8f0;line-height:28px}\
 .compact-list li{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9}\
 .drawer{margin-top:12px;border-top:1px solid #e2e8f0;padding-top:10px}\
 .drawer summary{cursor:pointer;font-weight:600;color:#1d4ed8}\
@@ -1218,13 +1379,12 @@ input[type=text],input[type=number],select,textarea{font-size:16px;padding:10px 
 .stores-table .st-addr{grid-area:addr;font-size:13px;overflow-wrap:anywhere}\
 .stores-table .st-dist{grid-area:dist;text-align:right;font-weight:600;color:#334155}\
 .stores-table .st-dist::after{content:\" км\"}\
-.cart-item{flex-wrap:wrap;align-items:flex-start;padding:10px}\
-.kpi{flex-direction:column;align-items:flex-start;gap:2px}\
-.check-btn{width:34px;height:34px}\
-.cart-item-body{flex:1 1 calc(100% - 48px)}\
-.cart-item-actions{width:100%;justify-content:flex-end;padding-top:6px;border-top:1px solid #f1f5f9;gap:6px}\
-.btn-sq{min-width:36px;min-height:36px;padding:6px 10px}\
-.cart-qty{min-width:34px;font-size:15px}\
+.cat-group{padding:8px 10px;margin-bottom:8px}\
+.cart-chip{min-height:32px;padding:5px 10px;font-size:13px}\
+.check-btn{width:28px;height:28px}\
+.cart-del{width:28px;height:28px}\
+.step-btn{width:30px;height:30px}\
+.cart-qty{line-height:30px;min-width:28px;font-size:14px}\
 #share .group .btn{flex:1 1 auto}\
 }\
 ";

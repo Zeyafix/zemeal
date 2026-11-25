@@ -448,6 +448,16 @@ fn weighted_lenta_items_use_per_kg_pricing() {
     assert!(scaled_reg.is_some_and(|val| (val - 72.0).abs() < 0.001));
 }
 
+fn extract_section<'a>(html: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
+    html.find(start_marker)
+        .and_then(|start| {
+            let tail = html.get(start..)?;
+            let end = tail.find(end_marker)?;
+            tail.get(..end)
+        })
+        .unwrap_or("")
+}
+
 #[test]
 fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> {
     let pin = sample_test_pin()?;
@@ -473,6 +483,7 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         category_filter: String::new(),
         offer_store_filter: String::new(),
         offer_category_filter: String::new(),
+        cart_store_filter: String::new(),
         selected_sort: "price".to_owned(),
         brand_filter: String::new(),
         catalog_only: false,
@@ -499,25 +510,22 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     assert!(!html_all.contains("javascript:alert(1)"));
     assert!(html_all.contains("prod-thumb-empty"));
 
-    let all_table_slice = html_all
-        .find("<table class=\"data-table offers-table\">")
-        .and_then(|idx| html_all.get(idx..))
-        .unwrap_or("");
+    let all_table_slice = extract_section(
+        &html_all,
+        "<table class=\"data-table offers-table\">",
+        "</table>",
+    );
     let img_pos = all_table_slice.find("https://cdn.api.lenta.com/sample-milk.webp");
     let price_pos = all_table_slice.find("83.99 RUB");
     assert!(img_pos.is_some() && price_pos.is_some() && img_pos < price_pos);
 
-    let cart_slice = html_all
-        .find("<div id=\"cart\"")
-        .and_then(|start| {
-            let tail = html_all.get(start..)?;
-            let end = tail.find("<div id=\"share\"")?;
-            tail.get(..end)
-        })
-        .unwrap_or("");
+    let cart_slice = extract_section(&html_all, "<div id=\"cart\"", "<div id=\"share\"");
     assert!(cart_slice.contains("class=\"cat-group\""));
     assert!(cart_slice.contains("Молочка и яйца"));
     assert!(cart_slice.contains("Овощи и фрукты"));
+    assert!(cart_slice.contains("cart_store=lenta%3A2337"));
+    assert!(cart_slice.contains("class=\"cart-stepper\""));
+    assert!(cart_slice.contains("class=\"cart-del\""));
     assert!(!cart_slice.contains("cart_category="));
     assert!(cart_slice.contains("<span class=\"cart-qty\">2 кг</span>"));
     let minus_pos = cart_slice.find(">−</button>");
@@ -525,31 +533,26 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     let plus_pos = cart_slice.find(">+</button>");
     assert!(minus_pos < qty_pos && qty_pos < plus_pos);
 
-    let first_cart_item = cart_slice
-        .find("<li class=\"cart-item")
-        .and_then(|start| {
-            let tail = cart_slice.get(start..)?;
-            let end = tail.find("</li>")?;
-            tail.get(..end)
-        })
-        .unwrap_or("");
+    let first_cart_item = extract_section(cart_slice, "<li class=\"cart-item", "</li>");
     assert!(!first_cart_item.contains("class=\"tag\""));
 
     let filtered_ctx = ViewContext {
         offer_store_filter: "lenta:2337".to_owned(),
         offer_category_filter: "dairy".to_owned(),
+        cart_store_filter: "lenta:2337".to_owned(),
         ..all_ctx
     };
     let html_filtered = render_page(&state, &filtered_ctx);
-    let table_slice = html_filtered
-        .find("<table class=\"data-table offers-table\">")
-        .and_then(|start| {
-            let tail = html_filtered.get(start..)?;
-            let end = tail.find("</table>")?;
-            tail.get(..end)
-        })
-        .unwrap_or("");
+    let table_slice = extract_section(
+        &html_filtered,
+        "<table class=\"data-table offers-table\">",
+        "</table>",
+    );
     assert!(table_slice.contains("Молоко Лента 2,5%"));
     assert!(!table_slice.contains("Лук репчатый, весовой"));
+
+    let filtered_cart = extract_section(&html_filtered, "<div id=\"cart\"", "<div id=\"share\"");
+    assert!(filtered_cart.contains("Молоко Лента 2,5%"));
+    assert!(!filtered_cart.contains("Лук репчатый, весовой"));
     Ok(())
 }

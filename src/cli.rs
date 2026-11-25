@@ -246,6 +246,9 @@ pub enum CartAction {
     Show {
         #[arg(long)]
         category: Option<String>,
+
+        #[arg(long)]
+        store: Option<String>,
     },
     ExportHash,
     InspectHash {
@@ -590,33 +593,7 @@ fn handle_cart(
                 format,
             )
         }
-        CartAction::AddCustom(args) => {
-            let store = state
-                .stores
-                .iter()
-                .find(|store| store.id == args.store)
-                .cloned()
-                .ok_or(ZemealError::StoreNotFound(args.store))?;
-            let price_kopecks = parse_rubles_to_kopecks(&args.price)?;
-            let category = parse_optional_category(args.category.as_deref())?;
-            let item_id = state.cart.add_custom(
-                &store,
-                CustomCartItem {
-                    product_name: &args.name,
-                    price_kopecks,
-                    quantity: args.qty,
-                    unit: args.unit,
-                    note: args.note,
-                    category,
-                },
-            )?;
-            state.save(state_path)?;
-            emit_action(
-                "added",
-                &format!("added custom item `{}` as `{item_id}`", args.name),
-                format,
-            )
-        }
+        CartAction::AddCustom(args) => handle_cart_add_custom(args, state, state_path, format),
         CartAction::SetQty { item, qty } => {
             state.cart.set_quantity(&item, qty)?;
             state.save(state_path)?;
@@ -657,11 +634,16 @@ fn handle_cart(
         CartAction::Undo => {
             state.cart.undo()?;
             state.save(state_path)?;
-            emit_cart_summary(&state.cart.summarize(), None, format)
+            emit_cart_summary(&state.cart.summarize(), None, None, format)
         }
-        CartAction::Show { category } => {
+        CartAction::Show { category, store } => {
             let parsed_cat = parse_optional_category(category.as_deref())?;
-            emit_cart_summary(&state.cart.summarize(), parsed_cat, format)
+            emit_cart_summary(
+                &state.cart.summarize(),
+                parsed_cat,
+                store.as_deref(),
+                format,
+            )
         }
         CartAction::ExportHash => handle_cart_export(state, format),
         CartAction::InspectHash { hash } => {
@@ -674,6 +656,39 @@ fn handle_cart(
             apply_location,
         } => handle_cart_import(state, state_path, &hash, mode, apply_location, format),
     }
+}
+
+fn handle_cart_add_custom(
+    args: CartAddCustomArgs,
+    state: &mut AppState,
+    state_path: &Path,
+    format: OutputFormat,
+) -> Result<()> {
+    let store = state
+        .stores
+        .iter()
+        .find(|store| store.id == args.store)
+        .cloned()
+        .ok_or(ZemealError::StoreNotFound(args.store))?;
+    let price_kopecks = parse_rubles_to_kopecks(&args.price)?;
+    let category = parse_optional_category(args.category.as_deref())?;
+    let item_id = state.cart.add_custom(
+        &store,
+        CustomCartItem {
+            product_name: &args.name,
+            price_kopecks,
+            quantity: args.qty,
+            unit: args.unit,
+            note: args.note,
+            category,
+        },
+    )?;
+    state.save(state_path)?;
+    emit_action(
+        "added",
+        &format!("added custom item `{}` as `{item_id}`", args.name),
+        format,
+    )
 }
 
 fn handle_cart_export(state: &AppState, format: OutputFormat) -> Result<()> {
@@ -1060,6 +1075,7 @@ fn resolve_search_text(raw_query: &str, category: Option<ProductCategory>) -> Re
 fn emit_cart_summary(
     summary: &CartSummary,
     category_filter: Option<ProductCategory>,
+    store_filter: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
     match format {
@@ -1083,7 +1099,10 @@ fn emit_cart_summary(
                 .groups
                 .iter()
                 .flat_map(|group| group.items.iter())
-                .filter(|item| category_filter.is_none_or(|cat| item.effective_category() == cat))
+                .filter(|item| {
+                    category_filter.is_none_or(|cat| item.effective_category() == cat)
+                        && store_filter.is_none_or(|sid| item.store_id == sid)
+                })
             {
                 let check = if item.checked { "x" } else { " " };
                 let note = item
