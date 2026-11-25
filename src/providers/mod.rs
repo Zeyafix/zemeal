@@ -228,13 +228,6 @@ pub fn aggregate_offers(
         .collect();
 
     let trimmed_text = query.text.trim();
-    let has_text_query = !trimmed_text.is_empty();
-    let effective_category = if has_text_query {
-        None
-    } else {
-        query.category_filter
-    };
-
     let lenta_stores: Vec<&Store> = scoped_stores
         .iter()
         .filter(|store| store.source == StoreSource::LentaMcp)
@@ -250,7 +243,7 @@ pub fn aggregate_offers(
         &scoped_stores,
         &lenta_stores,
         trimmed_text,
-        effective_category,
+        query.category_filter,
         query_open_prices,
     );
 
@@ -282,11 +275,7 @@ pub fn aggregate_offers(
         warning: None,
     });
 
-    if has_text_query {
-        offers.retain(|offer| offer_name_matches_query(&offer.name, trimmed_text));
-    } else if let Some(target_cat) = effective_category {
-        offers.retain(|offer| offer.effective_category() == target_cat);
-    }
+    filter_offers_by_query(&mut offers, trimmed_text, query.category_filter);
 
     let mut seen_offer_keys = HashSet::with_capacity(offers.len());
     offers
@@ -294,6 +283,20 @@ pub fn aggregate_offers(
 
     finalize_offers(&mut offers, query.sort);
     (offers, reports)
+}
+
+pub fn filter_offers_by_query(
+    offers: &mut Vec<ProductOffer>,
+    query_text: &str,
+    category_filter: Option<ProductCategory>,
+) {
+    let trimmed = query_text.trim();
+    if !trimmed.is_empty() {
+        offers.retain(|offer| offer_name_matches_query(&offer.name, trimmed));
+    }
+    if let Some(target_cat) = category_filter {
+        offers.retain(|offer| offer.effective_category() == target_cat);
+    }
 }
 
 type LentaSearchOutcome<'a> = (&'a str, Result<Vec<ProductOffer>>);

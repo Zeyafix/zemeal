@@ -639,14 +639,9 @@ fn post_products_search(
         .get("query")
         .map(|val| sanitize_text(val))
         .unwrap_or_default();
-    let requested_category = form
+    let category_filter = form
         .get("category")
         .and_then(|raw| ProductCategory::parse_slug(raw));
-    let effective_category = if raw_query.is_empty() {
-        requested_category
-    } else {
-        None
-    };
     let sort_raw = form.get("sort").map_or("price", String::as_str);
     let sort = match sort_raw {
         "price_desc" => OfferSort::PriceDesc,
@@ -676,7 +671,7 @@ fn post_products_search(
             .any(|store| store.has_catalog() && store.id == *target)
     });
     session.selected_search_store = valid_store_filter.clone().unwrap_or_default();
-    if let Some(cat) = effective_category {
+    if let Some(cat) = category_filter {
         cat.slug().clone_into(&mut session.selected_search_category);
     } else {
         session.selected_search_category.clear();
@@ -686,7 +681,7 @@ fn post_products_search(
     let query = OfferQuery {
         text: &raw_query,
         store_filter: valid_store_filter.as_deref(),
-        category_filter: effective_category,
+        category_filter,
         sort,
     };
     let (offers, reports) = aggregate_offers(

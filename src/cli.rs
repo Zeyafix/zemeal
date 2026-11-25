@@ -526,16 +526,11 @@ fn handle_products(
     match action {
         ProductsAction::Search(args) => {
             let raw_query = sanitize_text(&args.query);
-            let requested_category = parse_optional_category(args.category.as_deref())?;
-            let effective_category = if raw_query.is_empty() {
-                requested_category
-            } else {
-                None
-            };
+            let category_filter = parse_optional_category(args.category.as_deref())?;
             let query = OfferQuery {
                 text: &raw_query,
                 store_filter: args.store.as_deref(),
-                category_filter: effective_category,
+                category_filter,
                 sort: OfferSort::from(args.sort),
             };
             let (offers, reports) = aggregate_offers(

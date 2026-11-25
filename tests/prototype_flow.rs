@@ -14,7 +14,8 @@ use zemeal::model::{
     parse_rubles_to_kopecks,
 };
 use zemeal::providers::{
-    OfferSort, compare_offers_by_store, finalize_offers, lenta_mcp, local_feed,
+    OfferSort, compare_offers_by_store, filter_offers_by_query, finalize_offers, lenta_mcp,
+    local_feed,
 };
 use zemeal::share::{decode_cart, encode_cart};
 use zemeal::state::AppState;
@@ -822,4 +823,49 @@ fn web_render_pagination_50_hides_empty_stores_and_cleans_ui() -> Result<()> {
     let svg = render_overlay_svg(camera, Some(&pin), &stores);
     assert!(!svg.contains("#475569"));
     Ok(())
+}
+
+#[test]
+fn search_applies_category_filter_together_with_name_query() {
+    let mut offers = sample_web_offers();
+    offers.push(ProductOffer {
+        offer_id: "o3".to_owned(),
+        store_id: "lenta:2337".to_owned(),
+        store_name: "Гипер Лента".to_owned(),
+        store_address: "улица Руставели, 43".to_owned(),
+        store_distance_km: 1.0,
+        product_id: "lenta-sku:3".to_owned(),
+        name: "Хлебцы с луком, 75г".to_owned(),
+        unit: Some("75г".to_owned()),
+        barcode: None,
+        price_kopecks: 2699,
+        regular_price_kopecks: None,
+        discount_percent: None,
+        stock: None,
+        url: None,
+        image_url: None,
+        category: None,
+        is_weight: false,
+        source: "lenta-mcp:locc".to_owned(),
+    });
+
+    let mut by_name_and_cat = offers.clone();
+    filter_offers_by_query(&mut by_name_and_cat, "лук", Some(ProductCategory::Produce));
+    assert_eq!(by_name_and_cat.len(), 1);
+    assert_eq!(
+        by_name_and_cat.first().map(|item| item.name.as_str()),
+        Some("Лук репчатый, весовой")
+    );
+
+    let mut by_name_only = offers.clone();
+    filter_offers_by_query(&mut by_name_only, "лук", None);
+    assert_eq!(by_name_only.len(), 2);
+
+    let mut by_cat_only = offers;
+    filter_offers_by_query(&mut by_cat_only, "", Some(ProductCategory::Dairy));
+    assert_eq!(by_cat_only.len(), 1);
+    assert_eq!(
+        by_cat_only.first().map(|item| item.name.as_str()),
+        Some("Молоко Лента 2,5%")
+    );
 }
