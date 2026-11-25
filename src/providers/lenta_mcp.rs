@@ -1,0 +1,255 @@
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{Result, ZemealError};
+use crate::geo::{LocationPin, round_distance_km};
+use crate::model::{
+    CatalogCapability, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_text,
+};
+
+const LENTA_MCP_URL: &str = "https://mcp.lenta.com/mcp";
+
+#[derive(Debug, Serialize)]
+struct JsonRpcRequest<'a> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'static str,
+    params: ToolCallParams<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct ToolCallParams<'a> {
+    name: &'a str,
+    arguments: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcResponse {
+    result: Option<McpToolResult>,
+    error: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpToolResult {
+    #[serde(default)]
+    content: Vec<McpContentItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpContentItem {
+    #[serde(rename = "type")]
+    item_type: String,
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveStoreEnvelope {
+    data: Option<ResolveStoreData>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveStoreData {
+    #[serde(default)]
+    hubs: Vec<LentaHub>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LentaHub {
+    #[serde(rename = "aliasId")]
+    alias_id: u64,
+    name: String,
+    address: String,
+    format: String,
+    distance: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchProductsEnvelope {
+    data: Option<SearchProductsData>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchProductsData {
+    #[serde(default)]
+    items: Vec<LentaProductItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LentaProductItem {
+    id: u64,
+    name: String,
+    price: f64,
+    #[serde(rename = "priceRegular")]
+    price_regular: Option<f64>,
+    #[serde(rename = "discountPercent")]
+    discount_percent: Option<u32>,
+    stock: Option<f64>,
+    package: Option<String>,
+    url: Option<String>,
+}
+
+pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Store>> {
+    let args = serde_json::json!({
+        "latitude": pin.coords.lat,
+        "longitude": pin.coords.lon,
+    });
+    let text = call_mcp_tool(client, "storefront_resolve_store", args)?;
+    let parsed: ResolveStoreEnvelope = serde_json::from_str(&text)?;
+    if let Some(error_msg) = parsed.error {
+        return Err(ZemealError::Provider {
+            provider: "lenta-mcp".to_owned(),
+            message: error_msg,
+        });
+    }
+
+    let hubs = parsed.data.map_or_else(Vec::new, |data| data.hubs);
+    let mut stores = Vec::new();
+    for hub in hubs {
+        let distance_km = round_distance_km(hub.distance / 1000.0);
+        if distance_km > pin.radius_km {
+            continue;
+        }
+        let store_id = format!("lenta:{}", hub.alias_id);
+        let display_name = format!(
+            "Лента ({}, {})",
+            sanitize_text(&hub.format),
+            sanitize_text(&hub.name)
+        );
+        stores.push(Store {
+            id: store_id,
+            name: display_name,
+            brand: Some("Лента".to_owned()),
+            address: sanitize_text(&hub.address),
+            coords: None,
+            distance_km,
+            source: StoreSource::LentaMcp,
+            external_id: hub.alias_id.to_string(),
+            osm_type: None,
+            osm_id: None,
+            format_tag: Some(sanitize_text(&hub.format)),
+            capability: CatalogCapability::LiveApi,
+        });
+    }
+
+    Ok(stores)
+}
+
+pub fn search_store_products(
+    client: &Client,
+    store: &Store,
+    query: &str,
+) -> Result<Vec<ProductOffer>> {
+    let alias_id: u64 = store
+        .external_id
+        .parse()
+        .map_err(|_| ZemealError::Provider {
+            provider: "lenta-mcp".to_owned(),
+            message: format!("invalid lenta store id `{}`", store.external_id),
+        })?;
+
+    for channel in ["locc", "lo"] {
+        let args = serde_json::json!({
+            "query": query,
+            "storeId": alias_id,
+            "channel": channel,
+            "page": 1,
+        });
+        let text = call_mcp_tool(client, "storefront_products_search", args)?;
+        let parsed: SearchProductsEnvelope = serde_json::from_str(&text)?;
+        if let Some(error_msg) = parsed.error {
+            return Err(ZemealError::Provider {
+                provider: "lenta-mcp".to_owned(),
+                message: error_msg,
+            });
+        }
+        let items = parsed.data.map_or_else(Vec::new, |data| data.items);
+        if !items.is_empty() {
+            return Ok(map_products(store, channel, items));
+        }
+    }
+
+    Ok(Vec::new())
+}
+
+fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> Vec<ProductOffer> {
+    let mut offers = Vec::new();
+    for item in items {
+        let Ok(price_kopecks) = f64_rubles_to_kopecks(item.price) else {
+            continue;
+        };
+        let regular_price_kopecks = item
+            .price_regular
+            .and_then(|val| f64_rubles_to_kopecks(val).ok());
+        let name = sanitize_text(&item.name);
+        if name.is_empty() {
+            continue;
+        }
+        offers.push(ProductOffer {
+            offer_id: String::new(),
+            store_id: store.id.clone(),
+            store_name: store.name.clone(),
+            store_address: store.address.clone(),
+            store_distance_km: store.distance_km,
+            product_id: format!("lenta-sku:{}", item.id),
+            name,
+            unit: item
+                .package
+                .as_deref()
+                .map(sanitize_text)
+                .filter(|val| !val.is_empty()),
+            barcode: None,
+            price_kopecks,
+            regular_price_kopecks,
+            discount_percent: item.discount_percent,
+            stock: item.stock,
+            url: item.url,
+            source: format!("lenta-mcp:{channel}"),
+        });
+    }
+    offers
+}
+
+fn call_mcp_tool(client: &Client, tool_name: &str, arguments: Value) -> Result<String> {
+    let payload = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: ToolCallParams {
+            name: tool_name,
+            arguments,
+        },
+    };
+
+    let response = client
+        .post(LENTA_MCP_URL)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&payload)
+        .send()?
+        .error_for_status()?;
+
+    let rpc: JsonRpcResponse = response.json()?;
+    if let Some(error_val) = rpc.error {
+        return Err(ZemealError::Provider {
+            provider: "lenta-mcp".to_owned(),
+            message: error_val.to_string(),
+        });
+    }
+
+    let result = rpc.result.ok_or_else(|| ZemealError::Provider {
+        provider: "lenta-mcp".to_owned(),
+        message: "missing result field in JSON-RPC response".to_owned(),
+    })?;
+
+    result
+        .content
+        .into_iter()
+        .find(|item| item.item_type == "text")
+        .and_then(|item| item.text)
+        .ok_or_else(|| ZemealError::Provider {
+            provider: "lenta-mcp".to_owned(),
+            message: "missing text payload in MCP tool result".to_owned(),
+        })
+}
