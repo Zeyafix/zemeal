@@ -12,7 +12,9 @@ use zemeal::model::{
     CatalogCapability, LocalFeed, LocalFeedOffer, ManualPrice, ProductOffer, Store, StoreSource,
     format_kopecks, parse_rubles_to_kopecks,
 };
-use zemeal::providers::{OfferSort, compare_offers_by_store, finalize_offers, local_feed};
+use zemeal::providers::{
+    OfferSort, compare_offers_by_store, finalize_offers, lenta_mcp, local_feed,
+};
 use zemeal::share::{decode_cart, encode_cart};
 use zemeal::web::map::{MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport, click_to_coordinates};
 use zemeal::web::render::escape_html;
@@ -310,6 +312,16 @@ fn web_map_center_click_preserves_coordinates_and_html_escapes_scripts() -> Resu
     assert_eq!(
         escaped,
         "&lt;script&gt;alert(&quot;xss&quot; &amp; &#39;1&#39;)&lt;/script&gt;"
+    );
+
+    let (brand, title) = lenta_mcp::format_hub_title("dy", "ТК1507");
+    assert_eq!(brand, "Дом Лента (DIY)");
+    assert_eq!(title, "Дом Лента (DIY) (ТК1507)");
+    assert_eq!(
+        lenta_mcp::normalize_address_for_geocode(
+            "Санкт-Петербург, пр-кт Ветеранов, 55,лит.А,пом.1-Н"
+        ),
+        "Санкт-Петербург, проспект Ветеранов, 55"
     );
     Ok(())
 }

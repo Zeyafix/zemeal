@@ -234,6 +234,11 @@ fn render_map_widget(html: &mut String, state: &AppState, camera: MapCamera) {
             tile.z, tile.x, tile.y, tile.left_px, tile.top_px
         );
     }
+    let mapped_count = state
+        .stores
+        .iter()
+        .filter(|store| store.coords.is_some())
+        .count();
     let _res = write!(
         html,
         "<form class=\"map-click-form\" method=\"post\" action=\"/location/map-click\">\
@@ -250,8 +255,14 @@ fn render_map_widget(html: &mut String, state: &AppState, camera: MapCamera) {
         <span><i class=\"dot dot-green\"></i>Живой каталог (API)</span>\
         <span><i class=\"dot dot-amber\"></i>Локальные цены</span>\
         <span><i class=\"dot dot-slate\"></i>Найден в OSM</span>\
+        <span class=\"muted\">На карте: {mapped_count} из {}</span>\
         </div></div>",
-        camera.center.lat, camera.center.lon, camera.zoom, radius_km, cache_bust
+        camera.center.lat,
+        camera.center.lon,
+        camera.zoom,
+        radius_km,
+        cache_bust,
+        state.stores.len()
     );
 }
 
@@ -481,12 +492,17 @@ fn render_stores_table(html: &mut String, stores: &[&Store]) {
             CatalogCapability::LocalCatalog | CatalogCapability::OpenPrices => "pill pill-amber",
             CatalogCapability::DiscoveryOnly => "pill",
         };
+        let coord_badge = if store.coords.is_some() {
+            ""
+        } else {
+            " <span class=\"pill\">нет координат</span>"
+        };
         let _res = write!(
             html,
             "<tr>\
             <td class=\"nowrap\">{:.2} км</td>\
             <td><strong>{}</strong><div class=\"small muted\">{}</div></td>\
-            <td><span class=\"{cap_cls}\">{}</span></td>\
+            <td><span class=\"{cap_cls}\">{}</span>{coord_badge}</td>\
             <td class=\"mono small\">{}</td>\
             </tr>",
             store.distance_km,

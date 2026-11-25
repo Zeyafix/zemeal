@@ -9,6 +9,7 @@ use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance
 use crate::model::{
     CatalogCapability, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_text,
 };
+use crate::providers::nominatim;
 
 const LENTA_MCP_URL: &str = "https://mcp.lenta.com/mcp";
 
@@ -147,15 +148,13 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
     for (hub, coords) in nearby_hubs.into_iter().zip(resolved_coords) {
         let distance_km = round_distance_km(hub.distance / 1000.0);
         let store_id = format!("lenta:{}", hub.alias_id);
-        let display_name = format!(
-            "Лента ({}, {})",
-            sanitize_text(&hub.format),
-            sanitize_text(&hub.name)
-        );
+        let format_clean = sanitize_text(&hub.format);
+        let (brand_label, display_name) =
+            format_hub_title(&format_clean, &sanitize_text(&hub.name));
         stores.push(Store {
             id: store_id,
             name: display_name,
-            brand: Some("Лента".to_owned()),
+            brand: Some(brand_label),
             address: sanitize_text(&hub.address),
             coords,
             distance_km,
@@ -163,7 +162,7 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
             external_id: hub.alias_id.to_string(),
             osm_type: None,
             osm_id: None,
-            format_tag: Some(sanitize_text(&hub.format)),
+            format_tag: Some(format_clean),
             capability: CatalogCapability::LiveApi,
         });
     }
@@ -171,7 +170,69 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
     Ok(stores)
 }
 
+#[must_use]
+pub fn format_hub_title(format_code: &str, hub_name: &str) -> (String, String) {
+    let brand = match format_code {
+        "hyper" => "Гипер Лента",
+        "super" => "Супер Лента",
+        "econom" => "Лента Эконом",
+        "alco" => "Вингараж",
+        "mm" => "Монетка",
+        "dy" => "Дом Лента (DIY)",
+        "zoo" => "Лента Зоомаркет",
+        _ => "Лента",
+    };
+    (brand.to_owned(), format!("{brand} ({hub_name})"))
+}
+
+#[must_use]
+pub fn normalize_address_for_geocode(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for segment in raw.split(',') {
+        let trimmed = segment.trim();
+        let lower = trimmed.to_lowercase();
+        if trimmed.is_empty()
+            || lower.starts_with("лит.")
+            || lower.starts_with("пом.")
+            || lower.starts_with("помещ")
+        {
+            continue;
+        }
+        let cleaned = trimmed
+            .replace("пр-кт", "проспект")
+            .replace("пр.", "проспект")
+            .replace("бул-р.", "бульвар")
+            .replace("бул.", "бульвар")
+            .replace("ул.", "улица")
+            .replace("д.", "");
+        let normalized_ws = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized_ws.is_empty() {
+            parts.push(normalized_ws);
+        }
+    }
+    parts.join(", ")
+}
+
 fn lookup_hub_coords(client: &Client, pin: &LocationPin, hub: &LentaHub) -> Option<Coordinates> {
+    let max_allowed_km = (hub.distance / 1000.0) + 3.0;
+    if let Some(coords) = lookup_hub_coords_in_directory(client, pin, hub, max_allowed_km) {
+        return Some(coords);
+    }
+
+    let normalized = normalize_address_for_geocode(&hub.address);
+    let coords = nominatim::geocode_coords_fast(client, &normalized)?;
+    if haversine_distance_km(pin.coords, coords) <= max_allowed_km {
+        return Some(coords);
+    }
+    None
+}
+
+fn lookup_hub_coords_in_directory(
+    client: &Client,
+    pin: &LocationPin,
+    hub: &LentaHub,
+    max_allowed_km: f64,
+) -> Option<Coordinates> {
     let expected_code = hub.alias_id.to_string();
     let padded_code = if hub.alias_id < 10_000 {
         format!("{:04}", hub.alias_id)
@@ -191,7 +252,6 @@ fn lookup_hub_coords(client: &Client, pin: &LocationPin, hub: &LentaHub) -> Opti
     );
     let text = call_mcp_tool(client, "storefront_stores_list", args).ok()?;
     let parsed: StoresListEnvelope = serde_json::from_str(&text).ok()?;
-    let max_allowed_km = (hub.distance / 1000.0) + 3.0;
 
     for item in parsed.data?.items {
         let id_matches = item

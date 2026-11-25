@@ -58,6 +58,28 @@ pub fn geocode_address(client: &Client, address: &str, radius_km: f64) -> Result
 }
 
 #[must_use]
+pub fn geocode_coords_fast(client: &Client, address: &str) -> Option<Coordinates> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let response = client
+        .get(NOMINATIM_SEARCH_URL)
+        .timeout(Duration::from_secs(3))
+        .header("Accept-Language", "ru")
+        .query(&[("q", trimmed), ("format", "jsonv2"), ("limit", "1")])
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let places: Vec<NominatimPlace> = response.json().ok()?;
+    let first = places.into_iter().next()?;
+    let lat: f64 = first.lat.parse().ok()?;
+    let lon: f64 = first.lon.parse().ok()?;
+    Coordinates::new(lat, lon).ok()
+}
+
+#[must_use]
 pub fn reverse_geocode(client: &Client, coords: Coordinates) -> Option<String> {
     let lat_str = format!("{:.7}", coords.lat);
     let lon_str = format!("{:.7}", coords.lon);
