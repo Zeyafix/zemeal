@@ -9,11 +9,13 @@ use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{CatalogCapability, Store, StoreSource, sanitize_text};
 
-const OVERPASS_ENDPOINTS: [&str; 2] = [
+const PRIMARY_OVERPASS_ENDPOINT: &str = "https://overpass.openstreetmap.fr/api/interpreter";
+const FALLBACK_OVERPASS_ENDPOINTS: [&str; 2] = [
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass-api.de/api/interpreter",
 ];
-const OVERPASS_REQUEST_TIMEOUT_SECS: u64 = 4;
+const OVERPASS_REQUEST_TIMEOUT_SECS: u64 = 6;
+const KM_PER_LAT_DEGREE: f64 = 111.32;
 
 #[derive(Debug, Deserialize)]
 struct OverpassResponse {
@@ -40,17 +42,18 @@ struct OverpassElement {
 }
 
 pub fn fetch_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Store>> {
-    let radius_m = format!("{:.0}", pin.radius_km * 1000.0);
-    let query = format!(
-        "[out:json][timeout:4];(node[\"shop\"~\"supermarket|convenience|greengrocer|bakery|butcher|dairy\"](around:{radius_m},{lat},{lon});way[\"shop\"~\"supermarket|convenience|greengrocer|bakery|butcher|dairy\"](around:{radius_m},{lat},{lon}););out center 250;",
-        lat = pin.coords.lat,
-        lon = pin.coords.lon
-    );
+    let query = build_bbox_query(pin);
 
-    let results: Vec<std::result::Result<Vec<Store>, String>> = thread::scope(|scope| {
+    let mut errors = Vec::new();
+    match query_single_endpoint(client, PRIMARY_OVERPASS_ENDPOINT, &query, pin) {
+        Ok(stores) => return Ok(stores),
+        Err(err) => errors.push(err),
+    }
+
+    let fallback_results: Vec<std::result::Result<Vec<Store>, String>> = thread::scope(|scope| {
         let query_ref = query.as_str();
-        let mut handles = Vec::with_capacity(OVERPASS_ENDPOINTS.len());
-        for &endpoint in &OVERPASS_ENDPOINTS {
+        let mut handles = Vec::with_capacity(FALLBACK_OVERPASS_ENDPOINTS.len());
+        for &endpoint in &FALLBACK_OVERPASS_ENDPOINTS {
             handles
                 .push(scope.spawn(move || query_single_endpoint(client, endpoint, query_ref, pin)));
         }
@@ -64,8 +67,7 @@ pub fn fetch_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Sto
             .collect()
     });
 
-    let mut errors = Vec::new();
-    for outcome in results {
+    for outcome in fallback_results {
         match outcome {
             Ok(stores) => return Ok(stores),
             Err(err) => errors.push(err),
@@ -76,6 +78,21 @@ pub fn fetch_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Sto
         provider: "osm-overpass".to_owned(),
         message: errors.join(" | "),
     })
+}
+
+fn build_bbox_query(pin: &LocationPin) -> String {
+    let delta_lat = pin.radius_km / KM_PER_LAT_DEGREE;
+    let cos_lat = pin.coords.lat.to_radians().cos().abs().max(0.1);
+    let delta_lon = pin.radius_km / (KM_PER_LAT_DEGREE * cos_lat);
+
+    let south = (pin.coords.lat - delta_lat).clamp(-89.9, 89.9);
+    let north = (pin.coords.lat + delta_lat).clamp(-89.9, 89.9);
+    let west = (pin.coords.lon - delta_lon).clamp(-179.9, 179.9);
+    let east = (pin.coords.lon + delta_lon).clamp(-179.9, 179.9);
+
+    format!(
+        "[out:json][timeout:6];(node[\"shop\"=\"supermarket\"]({south:.5},{west:.5},{north:.5},{east:.5});way[\"shop\"=\"supermarket\"]({south:.5},{west:.5},{north:.5},{east:.5});node[\"shop\"=\"convenience\"]({south:.5},{west:.5},{north:.5},{east:.5}););out center 250;"
+    )
 }
 
 fn query_single_endpoint(
