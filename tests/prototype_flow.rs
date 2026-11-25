@@ -646,8 +646,19 @@ fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Resul
     assert!(cart_checked.contains("aria-pressed=\"true\""));
 
     state.cart.set_checked(&onion_id, false)?;
+    state.cart.set_quantity(&milk_id, 0)?;
+    assert_eq!(state.cart.items.len(), 2);
+    assert_eq!(state.cart.items.first().map(|item| item.quantity), Some(0));
+    let html_zero = render_page(&state, &ctx);
+    let cart_zero = extract_section(&html_zero, "<div id=\"cart\"", "<div id=\"share\"");
+    assert!(cart_zero.contains("Молоко Лента 2,5%"));
+    assert!(cart_zero.contains("<span class=\"cart-qty\">0</span>"));
+    assert!(cart_zero.contains("<strong>0.00 RUB</strong>"));
+    assert!(cart_zero.contains("aria-label=\"Уменьшить\" disabled"));
+
     let encoded = encode_cart(&state.cart, state.location.as_ref())?;
     let decoded = decode_cart(&encoded)?;
+    assert_eq!(decoded.items.first().map(|item| item.quantity), Some(0));
     assert_eq!(
         decoded
             .items
@@ -655,5 +666,8 @@ fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Resul
             .and_then(|item| item.image_url.as_deref()),
         None
     );
+
+    state.cart.set_quantity(&milk_id, 1)?;
+    assert_eq!(state.cart.items.first().map(|item| item.quantity), Some(1));
     Ok(())
 }

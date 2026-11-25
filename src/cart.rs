@@ -217,11 +217,14 @@ impl Cart {
         let Some(pos) = self.items.iter().position(|item| item.id == item_id) else {
             return Err(ZemealError::CartItemNotFound(item_id.to_owned()));
         };
-        self.push_undo_snapshot();
-        if quantity == 0 {
-            let _removed = self.items.remove(pos);
+        if self
+            .items
+            .get(pos)
+            .is_some_and(|item| item.quantity == quantity)
+        {
             return Ok(());
         }
+        self.push_undo_snapshot();
         if let Some(item) = self.items.get_mut(pos) {
             item.quantity = quantity;
         }

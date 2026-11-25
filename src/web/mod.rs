@@ -751,11 +751,7 @@ fn post_cart_set_qty(form: &HashMap<String, String>, state_path: &Path) -> Resul
     let mut state = AppState::load(state_path)?;
     state.cart.set_quantity(&item_id, qty)?;
     state.save(state_path)?;
-    Ok(if qty == 0 {
-        "Позиция удалена из корзины".to_owned()
-    } else {
-        format!("Количество обновлено: {qty}")
-    })
+    Ok(format!("Количество обновлено: {qty}"))
 }
 
 fn post_cart_check(

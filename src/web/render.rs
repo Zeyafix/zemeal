@@ -998,6 +998,7 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
     };
     let dec_qty = item.quantity.saturating_sub(1);
     let inc_qty = item.quantity.saturating_add(1);
+    let dec_disabled = if item.quantity == 0 { " disabled" } else { "" };
     let qty_display = if item.is_weight {
         format!("{} кг", item.quantity)
     } else {
@@ -1052,7 +1053,7 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
     render_hidden_return_filters(html, ctx);
     let _res = write!(
         html,
-        "<button class=\"step-btn\" type=\"submit\" aria-label=\"Уменьшить\">−</button></form>\
+        "<button class=\"step-btn\" type=\"submit\" aria-label=\"Уменьшить\"{dec_disabled}>−</button></form>\
         <span class=\"cart-qty\">{qty_display}</span>\
         <form data-partial=\"workspace\" method=\"post\" action=\"/cart/set-qty\">\
         <input type=\"hidden\" name=\"item\" value=\"{}\">\
@@ -1316,6 +1317,9 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 .cart-stepper{position:relative;z-index:2;display:inline-flex;align-items:center;border:1px solid #cbd5e1;border-radius:8px;background:#fff;overflow:hidden;flex-shrink:0}\
 .step-btn{width:28px;height:28px;border:0;background:#f8fafc;color:#0f172a;font:inherit;font-size:15px;font-weight:700;cursor:pointer;padding:0;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}\
 .step-btn:hover{background:#e2e8f0}\
+.step-btn:disabled{opacity:.38;cursor:not-allowed}\
+.step-btn:disabled:hover{background:#f8fafc}\
+.cart-item.is-checked .step-btn:disabled:hover{background:#ecfdf5}\
 .cart-qty{min-width:28px;text-align:center;font-weight:700;font-size:13px;color:#0f172a;padding:0 5px;white-space:nowrap;border-left:1px solid #e2e8f0;border-right:1px solid #e2e8f0;line-height:28px}\
 .compact-list li{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9}\
 .drawer{margin-top:12px;border-top:1px solid #e2e8f0;padding-top:10px}\

@@ -222,11 +222,6 @@ fn decode_wire_location(wire_loc: Option<WireLocation>) -> Result<Option<Locatio
 fn decode_wire_items(wire_items: Vec<WireCartItem>) -> Result<Vec<CartItem>> {
     let mut items = Vec::with_capacity(wire_items.len());
     for (idx, item) in wire_items.into_iter().enumerate() {
-        if item.q == 0 {
-            return Err(ZemealError::ShareFormat(
-                "item quantity must be >= 1".to_owned(),
-            ));
-        }
         let store_id = sanitize_text(&item.sid);
         let store_name = sanitize_text(&item.sn);
         let product_name = sanitize_text(&item.pn);
