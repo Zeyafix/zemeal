@@ -10,7 +10,7 @@ pub const MAP_HEIGHT: u32 = 420;
 const TILE_SIZE: f64 = 256.0;
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.685_578_49;
 const MAX_MERCATOR_LAT: f64 = 85.051_128_78;
-pub const MIN_ZOOM: u8 = 10;
+pub const MIN_ZOOM: u8 = 9;
 pub const MAX_ZOOM: u8 = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

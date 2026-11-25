@@ -776,6 +776,14 @@ fn web_render_pagination_50_hides_empty_stores_and_cleans_ui() -> Result<()> {
     assert!(!html_p1.contains("Координаты"));
     assert!(!html_p1.contains("Добавить вручную"));
     assert!(!html_p1.contains("Свои цены"));
+    assert!(!html_p1.contains("compare-grid"));
+    assert!(!html_p1.contains("action=\"/map/pan\""));
+    assert!(html_p1.contains(
+        "<div id=\"map-hud\" class=\"map-overlay map-tl\"><strong class=\"brand\">ZeMeal</strong></div>"
+    ));
+    assert!(html_p1.contains(
+        "id=\"radius-slider\" class=\"radius-slider\" type=\"range\" name=\"km\" min=\"0.5\" max=\"20\" step=\"0.1\""
+    ));
     assert!(
         html_p1.contains("<details id=\"stores\" class=\"drawer\"><summary>Магазины (3)</summary>")
     );

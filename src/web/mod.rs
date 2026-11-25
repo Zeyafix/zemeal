@@ -1011,7 +1011,9 @@ fn add_header<R: Read>(response: &mut Response<R>, name: &str, value: &str) {
     }
 }
 
-const APP_JS: &str = r"(() => {
+const APP_JS: &str = r#"(() => {
+  const MIN_ZOOM = 9;
+  const MAX_ZOOM = 17;
   const syncQtyWidth = (el) => {
     const len = Math.max(1, String(el.value || '1').length);
     el.style.width = `calc(${len}ch + 18px)`;
@@ -1031,14 +1033,14 @@ const APP_JS: &str = r"(() => {
     }
     const html = await resp.text();
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    if (scope === 'all') {
+    if (scope === 'all' || scope === 'map') {
       const nextMap = doc.getElementById('map-hero');
       const curMap = document.getElementById('map-hero');
       if (nextMap && curMap) curMap.replaceWith(document.importNode(nextMap, true));
-    } else {
-      const nextHud = doc.getElementById('map-hud');
-      const curHud = document.getElementById('map-hud');
-      if (nextHud && curHud) curHud.replaceWith(document.importNode(nextHud, true));
+    }
+    if (scope === 'map') {
+      window.scrollTo(sx, sy);
+      return;
     }
     const nextWs = doc.getElementById('workspace');
     const curWs = document.getElementById('workspace');
@@ -1065,18 +1067,230 @@ const APP_JS: &str = r"(() => {
     requestAnimationFrame(() => window.scrollTo(sx, sy));
   };
 
+  let mapBusy = false;
+  const postMap = (path, fields, scope) => {
+    if (mapBusy) return Promise.resolve();
+    mapBusy = true;
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(fields)) {
+      params.append(k, String(v));
+    }
+    return swapFrom(
+      path,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'X-Zemeal-Partial': '1',
+        },
+        body: params.toString(),
+      },
+      scope,
+      ''
+    )
+      .catch(() => {
+        const stage = document.querySelector('#map-hero .map-stage');
+        if (stage) stage.style.transform = '';
+      })
+      .finally(() => {
+        mapBusy = false;
+      });
+  };
+
+  const pointers = new Map();
+  let gesture = null;
+  let suppressMapClickUntil = 0;
+
+  const pinchDist = () => {
+    const pts = Array.from(pointers.values());
+    if (pts.length < 2) return 0;
+    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+  };
+
+  document.addEventListener('dragstart', (event) => {
+    if (event.target instanceof Element && event.target.closest('#map-hero .map-stage')) {
+      event.preventDefault();
+    }
+  });
+
+  document.addEventListener('pointerdown', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('.map-overlay')) return;
+    const stage = target.closest('#map-hero .map-stage');
+    if (!stage) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (mapBusy) return;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch (_) {}
+    if (pointers.size === 1) {
+      gesture = {
+        stage,
+        mode: 'click',
+        startX: event.clientX,
+        startY: event.clientY,
+        dx: 0,
+        dy: 0,
+        pinchStart: 0,
+        pinchScale: 1,
+      };
+    } else if (pointers.size === 2 && gesture) {
+      gesture.mode = 'pinch';
+      gesture.pinchStart = Math.max(10, pinchDist());
+      gesture.pinchScale = 1;
+      gesture.stage.classList.remove('is-dragging');
+    }
+  });
+
+  document.addEventListener('pointermove', (event) => {
+    if (!pointers.has(event.pointerId) || !gesture) return;
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (gesture.mode === 'pinch' && pointers.size >= 2) {
+      const dist = pinchDist();
+      const scale = Math.max(0.45, Math.min(2.6, dist / gesture.pinchStart));
+      gesture.pinchScale = scale;
+      gesture.stage.style.transform = `scale(${scale.toFixed(3)})`;
+      return;
+    }
+    if (gesture.mode === 'click' || gesture.mode === 'pan') {
+      const dx = event.clientX - gesture.startX;
+      const dy = event.clientY - gesture.startY;
+      if (gesture.mode === 'click' && Math.hypot(dx, dy) > 6) {
+        gesture.mode = 'pan';
+        gesture.stage.classList.add('is-dragging');
+      }
+      if (gesture.mode === 'pan') {
+        gesture.dx = dx;
+        gesture.dy = dy;
+        gesture.stage.style.transform = `translate3d(${Math.round(dx)}px,${Math.round(dy)}px,0)`;
+      }
+    }
+  });
+
+  const finishPointer = (event, cancelled) => {
+    if (!pointers.has(event.pointerId)) return;
+    pointers.delete(event.pointerId);
+    if (!gesture || pointers.size > 0) return;
+    const active = gesture;
+    gesture = null;
+    active.stage.classList.remove('is-dragging');
+    if (cancelled) {
+      active.stage.style.transform = '';
+      return;
+    }
+    suppressMapClickUntil = Date.now() + 300;
+    if (active.mode === 'pinch') {
+      const ratio = active.pinchScale || 1;
+      let delta = 0;
+      if (ratio >= 1.18) delta = ratio >= 1.75 ? 2 : 1;
+      else if (ratio <= 0.85) delta = ratio <= 0.57 ? -2 : -1;
+      if (delta !== 0) {
+        postMap('/map/zoom', { delta }, 'map');
+      } else {
+        active.stage.style.transform = '';
+      }
+      return;
+    }
+    if (active.mode === 'pan') {
+      const panDx = -Math.round(active.dx);
+      const panDy = -Math.round(active.dy);
+      if (Math.hypot(panDx, panDy) >= 4) {
+        postMap('/map/pan', { dx: panDx, dy: panDy }, 'map');
+      } else {
+        active.stage.style.transform = '';
+      }
+      return;
+    }
+    const form = active.stage.querySelector('.map-click-form');
+    const img = active.stage.querySelector('.map-overlay-input');
+    if (!form || !img) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const mapW = Number(img.getAttribute('width') || rect.width);
+    const mapH = Number(img.getAttribute('height') || rect.height);
+    const ptX = ((event.clientX - rect.left) * mapW) / rect.width;
+    const ptY = ((event.clientY - rect.top) * mapH) / rect.height;
+    const fd = new FormData(form);
+    const fields = { 'pt.x': ptX.toFixed(1), 'pt.y': ptY.toFixed(1) };
+    for (const [k, v] of fd.entries()) {
+      if (typeof v === 'string') fields[k] = v;
+    }
+    const slider = document.getElementById('radius-slider');
+    if (slider instanceof HTMLInputElement) {
+      fields.radius_km = slider.value;
+    }
+    postMap('/location/map-click', fields, 'all');
+  };
+
+  document.addEventListener('pointerup', (event) => finishPointer(event, false));
+  document.addEventListener('pointercancel', (event) => finishPointer(event, true));
+
+  let wheelTimer = 0;
+  let wheelDelta = 0;
+  document.addEventListener(
+    'wheel',
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const hero = target.closest('#map-hero');
+      if (!hero || target.closest('.map-overlay')) return;
+      event.preventDefault();
+      if (mapBusy) return;
+      const step = event.deltaY < 0 ? 1 : event.deltaY > 0 ? -1 : 0;
+      if (step === 0) return;
+      const stage = hero.querySelector('.map-stage');
+      const curZoom = Number(stage?.dataset.zoom || 12);
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, curZoom + wheelDelta + step));
+      const effectiveDelta = nextZoom - curZoom;
+      if (effectiveDelta === 0) return;
+      wheelDelta = Math.max(-3, Math.min(3, effectiveDelta));
+      if (stage) {
+        const previewScale = wheelDelta > 0 ? 1.12 : 0.89;
+        stage.style.transform = `scale(${previewScale})`;
+      }
+      clearTimeout(wheelTimer);
+      wheelTimer = setTimeout(() => {
+        const delta = wheelDelta;
+        wheelDelta = 0;
+        if (delta !== 0) {
+          postMap('/map/zoom', { delta }, 'map');
+        }
+      }, 130);
+    },
+    { passive: false }
+  );
+
   syncAllQtyInputs();
 
   document.addEventListener('input', (event) => {
     const target = event.target;
-    if (target instanceof HTMLInputElement && target.classList.contains('w-qty')) {
+    if (!(target instanceof HTMLInputElement)) return;
+    if (target.classList.contains('w-qty')) {
       syncQtyWidth(target);
+      return;
+    }
+    if (target.id === 'radius-slider') {
+      const val = Number(target.value);
+      const formatted = Number.isFinite(val) ? val.toFixed(1) : target.value;
+      const out = document.getElementById('radius-value');
+      if (out) out.textContent = `${formatted} км`;
+      document.querySelectorAll('input[name="radius_km"]').forEach((el) => {
+        if (el instanceof HTMLInputElement) el.value = formatted;
+      });
     }
   });
 
   document.addEventListener('change', (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
+    if (target instanceof HTMLInputElement && target.id === 'radius-slider') {
+      if (target.form && target.form.dataset.hasPin === '1') {
+        target.form.requestSubmit();
+      }
+      return;
+    }
     const select = target.closest('select[data-autosubmit]');
     if (select && select.form) {
       select.form.requestSubmit();
@@ -1084,8 +1298,13 @@ const APP_JS: &str = r"(() => {
   });
 
   document.addEventListener('click', (event) => {
+    const target = event.target;
+    if (target instanceof Element && target.closest('.map-overlay-input') && Date.now() < suppressMapClickUntil) {
+      event.preventDefault();
+      return;
+    }
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const link = event.target.closest('a[data-partial]');
+    const link = target instanceof Element ? target.closest('a[data-partial]') : null;
     if (!link) return;
     const href = link.getAttribute('href');
     if (!href) return;
@@ -1139,4 +1358,4 @@ const APP_JS: &str = r"(() => {
     });
   });
 })();
-";
+"#;

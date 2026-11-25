@@ -2,12 +2,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::cart::{CartItem, CartSummary};
-use crate::geo::{DEFAULT_RADIUS_KM, LocationPin};
+use crate::geo::DEFAULT_RADIUS_KM;
 use crate::model::{
-    CatalogCapability, ProductCategory, ProductOffer, ProviderReport, Store, StoreComparisonRow,
-    format_kopecks, format_price_label, format_store_display_name, sanitize_https_url,
+    CatalogCapability, ProductCategory, ProductOffer, ProviderReport, Store, format_kopecks,
+    format_price_label, format_store_display_name, sanitize_https_url,
 };
-use crate::providers::compare_offers_by_store;
 use crate::share::{DecodedSharedCart, encode_cart};
 use crate::state::AppState;
 use crate::web::map::{MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport};
@@ -65,7 +64,7 @@ pub fn render_page(state: &AppState, ctx: &ViewContext) -> String {
     html.push_str(STYLESHEET);
     html.push_str("</style><script src=\"/app.js\" defer></script></head><body>");
 
-    render_map_hero(&mut html, state, ctx.camera, &summary);
+    render_map_hero(&mut html, state, ctx.camera);
 
     html.push_str("<div id=\"workspace\" class=\"workspace\">");
     render_location_bar(&mut html, state, ctx);
@@ -99,11 +98,12 @@ fn render_mobile_dock(html: &mut String, summary: &CartSummary) {
     );
 }
 
-fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera, summary: &CartSummary) {
+fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera) {
     let radius_km = state
         .location
         .as_ref()
         .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km);
+    let slider_km = radius_km.clamp(0.5, 20.0);
     let viewport = build_viewport(camera);
     let pin_tag = state.location.as_ref().map_or_else(
         || "none".to_owned(),
@@ -122,69 +122,56 @@ fn render_map_hero(html: &mut String, state: &AppState, camera: MapCamera, summa
         pin_tag,
         state.stores.len()
     );
-    let catalog_stores_count = state.stores.iter().filter(|s| s.has_catalog()).count();
-    let mapped_count = state
-        .stores
-        .iter()
-        .filter(|store| store.has_catalog() && store.coords.is_some())
-        .count();
-    let radius_badge = state.location.as_ref().map_or_else(
-        || "Без метки".to_owned(),
-        |pin| format!("{:.1} км", pin.radius_km),
-    );
 
     let _res = write!(
         html,
         "<section id=\"map-hero\" class=\"map-hero\">\
         <div id=\"map-hud\" class=\"map-overlay map-tl\">\
         <strong class=\"brand\">ZeMeal</strong>\
-        <span class=\"tag tag-blue\">{}</span>\
-        <span class=\"tag hud-stores\">Магазины: {mapped_count}/{catalog_stores_count}</span>\
-        <a class=\"tag tag-green hud-cart\" href=\"#cart\">Корзина: {} · {}</a>\
         </div>\
         <div class=\"map-overlay map-tr\">\
-        <form data-partial=\"all\" method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"-240\"><input type=\"hidden\" name=\"dy\" value=\"0\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Влево\">←</button></form>\
-        <form data-partial=\"all\" method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"0\"><input type=\"hidden\" name=\"dy\" value=\"-140\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Вверх\">↑</button></form>\
-        <form data-partial=\"all\" method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"0\"><input type=\"hidden\" name=\"dy\" value=\"140\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Вниз\">↓</button></form>\
-        <form data-partial=\"all\" method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"240\"><input type=\"hidden\" name=\"dy\" value=\"0\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Вправо\">→</button></form>\
-        <form data-partial=\"all\" method=\"post\" action=\"/map/zoom\"><input type=\"hidden\" name=\"delta\" value=\"-1\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Отдалить\">−</button></form>\
+        <form data-partial=\"map\" method=\"post\" action=\"/map/zoom\"><input type=\"hidden\" name=\"delta\" value=\"-1\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Отдалить\">−</button></form>\
         <span class=\"tag map-zoom-tag\">z{}</span>\
-        <form data-partial=\"all\" method=\"post\" action=\"/map/zoom\"><input type=\"hidden\" name=\"delta\" value=\"1\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Приблизить\">+</button></form>\
-        <form data-partial=\"all\" method=\"post\" action=\"/map/center\"><button class=\"btn btn-map\" type=\"submit\">К метке</button></form>\
+        <form data-partial=\"map\" method=\"post\" action=\"/map/zoom\"><input type=\"hidden\" name=\"delta\" value=\"1\"><button class=\"btn btn-map\" type=\"submit\" aria-label=\"Приблизить\">+</button></form>\
+        <form data-partial=\"map\" method=\"post\" action=\"/map/center\"><button class=\"btn btn-map\" type=\"submit\">К метке</button></form>\
         <a class=\"btn btn-map map-json-link\" href=\"/api/state\">JSON</a>\
         </div>\
-        <div class=\"map-stage\" style=\"width:{MAP_WIDTH}px;height:{MAP_HEIGHT}px;\">",
-        escape_html(&radius_badge),
-        summary.item_count,
-        escape_html(&format_kopecks(summary.total_kopecks)),
-        camera.zoom
+        <div class=\"map-stage\" data-zoom=\"{}\" style=\"width:{MAP_WIDTH}px;height:{MAP_HEIGHT}px;\">",
+        camera.zoom, camera.zoom
     );
 
     for tile in &viewport.tiles {
         let _res = write!(
             html,
-            "<img class=\"map-tile\" src=\"https://tile.openstreetmap.org/{}/{}/{}.png\" alt=\"\" style=\"left:{:.1}px;top:{:.1}px;\" width=\"256\" height=\"256\" loading=\"lazy\">",
+            "<img class=\"map-tile\" src=\"https://tile.openstreetmap.org/{}/{}/{}.png\" alt=\"\" style=\"left:{:.1}px;top:{:.1}px;\" width=\"256\" height=\"256\" loading=\"lazy\" draggable=\"false\">",
             tile.z, tile.x, tile.y, tile.left_px, tile.top_px
         );
     }
 
+    let has_pin_flag = if state.location.is_some() { "1" } else { "0" };
     let _res = write!(
         html,
         "<form class=\"map-click-form\" method=\"post\" action=\"/location/map-click\">\
         <input type=\"hidden\" name=\"view_lat\" value=\"{:.7}\">\
         <input type=\"hidden\" name=\"view_lon\" value=\"{:.7}\">\
         <input type=\"hidden\" name=\"view_zoom\" value=\"{}\">\
-        <input type=\"hidden\" name=\"radius_km\" value=\"{:.2}\">\
-        <input class=\"map-overlay-input\" type=\"image\" name=\"pt\" src=\"/map-overlay.svg?v={}\" width=\"{MAP_WIDTH}\" height=\"{MAP_HEIGHT}\" alt=\"Карта\">\
+        <input type=\"hidden\" name=\"radius_km\" value=\"{slider_km:.1}\">\
+        <input class=\"map-overlay-input\" type=\"image\" name=\"pt\" src=\"/map-overlay.svg?v={}\" width=\"{MAP_WIDTH}\" height=\"{MAP_HEIGHT}\" alt=\"Карта\" draggable=\"false\">\
         </form>\
         </div>\
         <div class=\"map-overlay map-bl\">\
         <span><i class=\"dot dot-red\"></i>Метка</span>\
         <span><i class=\"dot dot-green\"></i>Магазины</span>\
+        <span class=\"map-osm-attr\">© OpenStreetMap</span>\
         </div>\
-        <span class=\"map-attr\">© OpenStreetMap</span>\
+        <form id=\"radius-form\" data-partial=\"all\" data-has-pin=\"{has_pin_flag}\" class=\"map-overlay map-br\" method=\"post\" action=\"/location/radius\">\
+        <label class=\"radius-label\" for=\"radius-slider\">Радиус</label>\
+        <input id=\"radius-slider\" class=\"radius-slider\" type=\"range\" name=\"km\" min=\"0.5\" max=\"20\" step=\"0.1\" value=\"{slider_km:.1}\" aria-label=\"Радиус поиска км\">\
+        <output id=\"radius-value\" class=\"radius-val\" for=\"radius-slider\">{slider_km:.1} км</output>\
+        <noscript><button class=\"btn btn-map\" type=\"submit\">Ок</button></noscript>\
+        </form>\
         </section>",
-        camera.center.lat, camera.center.lon, camera.zoom, radius_km, cache_bust
+        camera.center.lat, camera.center.lon, camera.zoom, cache_bust
     );
 }
 
@@ -193,28 +180,26 @@ fn render_location_bar(html: &mut String, state: &AppState, ctx: &ViewContext) {
         "Санкт-Петербург, улица Подводника Кузьмина, 12",
         |pin| pin.query.as_str(),
     );
-    let radius_km = state
+    let slider_km = state
         .location
         .as_ref()
-        .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km);
+        .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km)
+        .clamp(0.5, 20.0);
 
     html.push_str("<div class=\"card bar-card\">");
     let _res = write!(
         html,
         "<div class=\"bar-top\">\
         <form data-partial=\"all\" class=\"row grow loc-form\" method=\"post\" action=\"/location/set\">\
+        <input type=\"hidden\" name=\"radius_km\" value=\"{slider_km:.1}\">\
         <input class=\"grow\" type=\"text\" name=\"address\" value=\"{}\" placeholder=\"Адрес\" aria-label=\"Адрес\" required>\
-        <input class=\"w-radius\" type=\"number\" name=\"radius_km\" value=\"{radius_km:.1}\" min=\"0.1\" max=\"50\" step=\"0.1\" aria-label=\"Радиус км\" required>\
         <button class=\"btn btn-primary\" type=\"submit\">Найти магазины</button>\
         </form>",
         escape_html(default_addr)
     );
 
-    if let Some(pin) = &state.location {
-        html.push_str("<div class=\"bar-presets\">");
-        render_radius_presets(html, pin);
+    if state.location.is_some() {
         html.push_str("<form data-partial=\"all\" method=\"post\" action=\"/location/clear\"><button class=\"btn btn-ghost\" type=\"submit\">Сбросить</button></form>");
-        html.push_str("</div>");
     }
     html.push_str("</div>");
 
@@ -228,23 +213,6 @@ fn render_location_bar(html: &mut String, state: &AppState, ctx: &ViewContext) {
 
     render_stores_drawer(html, state, ctx);
     html.push_str("</div>");
-}
-
-fn render_radius_presets(html: &mut String, pin: &LocationPin) {
-    for km in [0.5_f64, 1.0, 2.0, 2.5, 3.0, 5.0] {
-        let active = (pin.radius_km - km).abs() < 0.05;
-        let cls = if active {
-            "btn btn-primary"
-        } else {
-            "btn btn-ghost"
-        };
-        let _res = write!(
-            html,
-            "<form data-partial=\"all\" method=\"post\" action=\"/location/radius\">\
-            <input type=\"hidden\" name=\"km\" value=\"{km}\">\
-            <button class=\"{cls}\" type=\"submit\">{km} км</button></form>"
-        );
-    }
 }
 
 fn render_stores_drawer(html: &mut String, state: &AppState, ctx: &ViewContext) {
@@ -423,8 +391,6 @@ fn render_products_card(html: &mut String, state: &AppState, ctx: &ViewContext) 
     );
 
     if !state.last_offers.is_empty() {
-        let comparison = compare_offers_by_store(&state.last_offers);
-        render_comparison_block(html, &comparison);
         render_offers_table(html, &state.last_offers, ctx);
     }
 
@@ -517,43 +483,6 @@ fn render_hidden_return_filters(html: &mut String, ctx: &ViewContext) {
         escape_html(&ctx.selected_sort),
         ctx.page.max(1)
     );
-}
-
-fn render_comparison_block(html: &mut String, rows: &[StoreComparisonRow]) {
-    if rows.is_empty() {
-        return;
-    }
-    html.push_str("<div class=\"compare-grid\">");
-    for (idx, row) in rows.iter().enumerate() {
-        let best_cls = if idx == 0 {
-            "compare-item compare-best"
-        } else {
-            "compare-item"
-        };
-        let badge = if idx == 0 {
-            "<span class=\"tag tag-green\">Лучшая цена</span>"
-        } else {
-            ""
-        };
-        let display_name = format_store_display_name(&row.store_name);
-        let _res = write!(
-            html,
-            "<div class=\"{best_cls}\">\
-            <div class=\"compare-top\"><strong>{}</strong>{badge}</div>\
-            <div class=\"compare-price\">{}</div>\
-            <div>{}</div>\
-            <div class=\"muted\">{:.2} км</div>\
-            </div>",
-            escape_html(&display_name),
-            escape_html(&format_price_label(
-                row.cheapest_price_kopecks,
-                row.cheapest_is_weight
-            )),
-            escape_html(&row.cheapest_product_name),
-            row.store_distance_km
-        );
-    }
-    html.push_str("</div>");
 }
 
 fn render_offers_table(html: &mut String, offers: &[ProductOffer], ctx: &ViewContext) {
@@ -1129,15 +1058,19 @@ body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:15
 .map-overlay{position:absolute;z-index:10;display:flex;align-items:center;gap:8px;background:rgba(255,255,255,.94);backdrop-filter:blur(6px);border:1px solid #cbd5e1;border-radius:10px;padding:7px 12px;box-shadow:0 2px 8px rgba(15,23,42,.12)}\
 .map-overlay form{margin:0}\
 .map-tl{top:12px;left:16px;pointer-events:none}\
-.hud-cart{pointer-events:auto;text-decoration:none}\
 .map-tr{top:12px;right:16px}\
 .map-bl{bottom:12px;left:16px;gap:14px;pointer-events:none}\
+.map-br{bottom:12px;right:16px;gap:10px}\
+.map-osm-attr{font-size:12px;color:#64748b;border-left:1px solid #cbd5e1;padding-left:10px}\
+.radius-label{font-size:13px;font-weight:600;color:#334155;white-space:nowrap}\
+.radius-slider{width:140px;accent-color:#2563eb;cursor:pointer;margin:0;padding:0;border:0;background:transparent}\
+.radius-val{min-width:54px;text-align:right;font-size:13px;font-weight:700;color:#1d4ed8;white-space:nowrap;font-variant-numeric:tabular-nums}\
 .brand{font-size:1.1rem;letter-spacing:-0.02em}\
-.map-stage{position:relative;overflow:hidden;background:#e2e8f0;flex-shrink:0}\
+.map-stage{position:relative;overflow:hidden;background:#e2e8f0;flex-shrink:0;touch-action:none;cursor:grab;will-change:transform;transition:transform .08s ease-out}\
+.map-stage.is-dragging{cursor:grabbing;transition:none}\
 .map-tile{position:absolute;display:block;pointer-events:none;user-select:none}\
 .map-click-form{position:absolute;inset:0;margin:0}\
-.map-overlay-input{display:block;width:100%;height:100%;cursor:crosshair;background:transparent;border:0;padding:0}\
-.map-attr{position:absolute;right:16px;bottom:12px;z-index:10;background:rgba(255,255,255,.9);padding:4px 10px;border-radius:6px;font-size:12px;color:#334155;pointer-events:none}\
+.map-overlay-input{display:block;width:100%;height:100%;cursor:inherit;background:transparent;border:0;padding:0;user-select:none;-webkit-user-drag:none}\
 .workspace{width:100%;max-width:1280px;margin:0 auto;padding:14px 20px 28px}\
 .layout{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:16px;align-items:start}\
 .col-main,.col-side{display:flex;flex-direction:column;gap:16px;min-width:0}\
@@ -1146,8 +1079,6 @@ body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:15
 .bar-card{margin-bottom:14px}\
 .bar-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}\
 .bar-top form{margin:0}\
-.bar-presets{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\
-.bar-presets form{margin:0}\
 .addr-line{margin-top:10px;font-weight:500;color:#334155;overflow-wrap:anywhere}\
 .card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}\
 .card-head form{margin:0}\
@@ -1157,7 +1088,6 @@ body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:15
 .group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}\
 .group form{margin:0}\
 .grow{flex:1;min-width:0}\
-.w-radius{width:92px}\
 .w-cat{width:170px}\
 .w-store{width:195px}\
 input.w-qty{width:calc(1ch + 18px);min-width:28px;max-width:76px;height:36px;padding:6px 6px;text-align:center;field-sizing:content;-moz-appearance:textfield}\
@@ -1203,11 +1133,6 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 .disc-badge{display:inline-block;padding:1px 5px;border-radius:4px;font-size:11px;font-weight:700;background:#fef3c7;color:#92400e;white-space:nowrap}\
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:middle}\
 .dot-red{background:#dc2626}.dot-green{background:#059669}\
-.compare-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px}\
-.compare-item{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px}\
-.compare-best{border-color:#10b981;background:#f0fdf4}\
-.compare-top{display:flex;justify-content:space-between;align-items:center;gap:8px}\
-.compare-price{font-size:1.25rem;font-weight:700;margin:6px 0}\
 .table-wrap{overflow-x:auto}\
 #offers-top{scroll-margin-top:16px}\
 .data-table{width:100%;border-collapse:collapse;font-size:14px}\
@@ -1287,27 +1212,25 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 }\
 @media (max-width:768px){\
 .map-hero{height:270px}\
-.map-tl{top:8px;left:8px;right:8px;padding:6px 10px;justify-content:space-between;gap:6px}\
-.hud-stores,.map-zoom-tag,.map-json-link,.map-bl{display:none}\
-.map-tr{top:auto;bottom:8px;left:8px;right:8px;padding:5px 8px;justify-content:space-between;gap:4px}\
-.map-tr .btn-map{padding:6px 9px;min-width:34px;min-height:34px}\
-.map-attr{top:50px;right:8px;bottom:auto;padding:2px 7px;font-size:11px}\
+.map-tl{top:8px;left:8px;padding:6px 10px}\
+.map-zoom-tag,.map-json-link,.map-bl{display:none}\
+.map-tr{top:8px;right:8px;padding:4px 6px;gap:4px}\
+.map-tr .btn-map{padding:5px 9px;min-width:34px;min-height:34px}\
+.map-br{bottom:8px;left:8px;right:8px;padding:6px 10px;gap:8px}\
+.map-br .radius-slider{flex:1;width:auto;min-width:0}\
 .card{padding:12px}\
 .bar-card{margin-bottom:12px}\
 input[type=text],input[type=number],select,textarea{font-size:16px;padding:10px 12px}\
 .btn{min-height:38px;padding:8px 12px}\
-.loc-form{flex-wrap:wrap;width:100%}\
+.loc-form{flex:1 1 100%;flex-wrap:wrap;width:100%}\
 .loc-form .grow{flex:1 1 100%}\
-.loc-form .w-radius{width:88px}\
 .loc-form .btn-primary{flex:1}\
-.bar-presets{width:100%;flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}\
-.bar-presets::-webkit-scrollbar,.compare-grid::-webkit-scrollbar{display:none}\
+.bar-top>form:not(.loc-form){flex:1 1 100%}\
+.bar-top>form:not(.loc-form) .btn{width:100%}\
 .search-form{display:grid;grid-template-columns:1fr 1fr;gap:8px}\
 .search-form input[name=\"query\"]{grid-column:1 / -1;width:100%}\
 .search-form .w-cat,.search-form .w-store{width:100%}\
 .search-form .btn-primary{grid-column:1 / -1;width:100%}\
-.compare-grid{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;gap:8px;padding-bottom:4px;scrollbar-width:none}\
-.compare-item{flex:0 0 78%;scroll-snap-align:start}\
 .table-wrap{overflow-x:visible}\
 .offers-table thead,.stores-table thead{display:none}\
 .offers-table,.offers-table tbody,.stores-table,.stores-table tbody{display:block;width:100%}\
