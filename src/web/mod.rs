@@ -998,6 +998,9 @@ const APP_JS: &str = r"(() => {
     const nextWs = doc.getElementById('workspace');
     const curWs = document.getElementById('workspace');
     if (nextWs && curWs) curWs.replaceWith(document.importNode(nextWs, true));
+    const nextDock = doc.getElementById('mobile-dock');
+    const curDock = document.getElementById('mobile-dock');
+    if (nextDock && curDock) curDock.replaceWith(document.importNode(nextDock, true));
     if (resp.url) {
       window.history.replaceState(null, '', resp.url);
     }

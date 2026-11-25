@@ -481,6 +481,9 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
         origin_url: "http://127.0.0.1:8080".to_owned(),
     };
     let html_all = render_page(&state, &all_ctx);
+    assert!(html_all.contains("name=\"viewport\""));
+    assert!(html_all.contains("@media (max-width:768px)"));
+    assert!(html_all.contains("id=\"mobile-dock\""));
     assert!(html_all.contains("<script src=\"/app.js\" defer></script>"));
     assert!(html_all.contains("data-partial=\"workspace\""));
     assert!(html_all.contains("<select class=\"w-cat\" name=\"category\""));
@@ -497,7 +500,7 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     assert!(html_all.contains("prod-thumb-empty"));
 
     let all_table_slice = html_all
-        .find("<table class=\"data-table\">")
+        .find("<table class=\"data-table offers-table\">")
         .and_then(|idx| html_all.get(idx..))
         .unwrap_or("");
     let img_pos = all_table_slice.find("https://cdn.api.lenta.com/sample-milk.webp");
@@ -539,7 +542,7 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     };
     let html_filtered = render_page(&state, &filtered_ctx);
     let table_slice = html_filtered
-        .find("<table class=\"data-table\">")
+        .find("<table class=\"data-table offers-table\">")
         .and_then(|start| {
             let tail = html_filtered.get(start..)?;
             let end = tail.find("</table>")?;
