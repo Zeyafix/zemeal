@@ -1,9 +1,11 @@
+use std::thread;
+
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Result, ZemealError};
-use crate::geo::{Coordinates, LocationPin, round_distance_km};
+use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{
     CatalogCapability, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_text,
 };
@@ -104,6 +106,7 @@ struct StoresListData {
 
 #[derive(Debug, Deserialize)]
 struct LentaStoreDirectoryItem {
+    id: Option<String>,
     latitude: Option<f64>,
     longitude: Option<f64>,
 }
@@ -122,20 +125,33 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
         });
     }
 
-    let hubs = parsed.data.map_or_else(Vec::new, |data| data.hubs);
-    let mut stores = Vec::new();
-    for hub in hubs {
-        let distance_km = round_distance_km(hub.distance / 1000.0);
-        if distance_km > pin.radius_km {
-            continue;
+    let nearby_hubs: Vec<LentaHub> = parsed
+        .data
+        .map_or_else(Vec::new, |data| data.hubs)
+        .into_iter()
+        .filter(|hub| round_distance_km(hub.distance / 1000.0) <= pin.radius_km)
+        .collect();
+
+    let resolved_coords: Vec<Option<Coordinates>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(nearby_hubs.len());
+        for hub in &nearby_hubs {
+            handles.push(scope.spawn(move || lookup_hub_coords(client, pin, hub)));
         }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().ok().flatten())
+            .collect()
+    });
+
+    let mut stores = Vec::with_capacity(nearby_hubs.len());
+    for (hub, coords) in nearby_hubs.into_iter().zip(resolved_coords) {
+        let distance_km = round_distance_km(hub.distance / 1000.0);
         let store_id = format!("lenta:{}", hub.alias_id);
         let display_name = format!(
             "Лента ({}, {})",
             sanitize_text(&hub.format),
             sanitize_text(&hub.name)
         );
-        let coords = lookup_hub_coords(client, hub.alias_id);
         stores.push(Store {
             id: store_id,
             name: display_name,
@@ -155,15 +171,47 @@ pub fn resolve_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<S
     Ok(stores)
 }
 
-fn lookup_hub_coords(client: &Client, alias_id: u64) -> Option<Coordinates> {
-    let args = serde_json::json!({
-        "query": alias_id.to_string(),
-        "page": 1,
-    });
+fn lookup_hub_coords(client: &Client, pin: &LocationPin, hub: &LentaHub) -> Option<Coordinates> {
+    let expected_code = hub.alias_id.to_string();
+    let padded_code = if hub.alias_id < 10_000 {
+        format!("{:04}", hub.alias_id)
+    } else {
+        expected_code.clone()
+    };
+    let city = hub
+        .address
+        .split(',')
+        .next()
+        .map(str::trim)
+        .filter(|part| !part.is_empty());
+
+    let args = city.map_or_else(
+        || serde_json::json!({ "query": padded_code, "page": 1 }),
+        |city_name| serde_json::json!({ "city": city_name, "query": padded_code, "page": 1 }),
+    );
     let text = call_mcp_tool(client, "storefront_stores_list", args).ok()?;
     let parsed: StoresListEnvelope = serde_json::from_str(&text).ok()?;
-    let first = parsed.data?.items.into_iter().next()?;
-    Coordinates::new(first.latitude?, first.longitude?).ok()
+    let max_allowed_km = (hub.distance / 1000.0) + 3.0;
+
+    for item in parsed.data?.items {
+        let id_matches = item
+            .id
+            .as_deref()
+            .is_some_and(|raw| raw.trim_start_matches('0') == expected_code);
+        if !id_matches {
+            continue;
+        }
+        let (Some(lat), Some(lon)) = (item.latitude, item.longitude) else {
+            continue;
+        };
+        let Ok(coords) = Coordinates::new(lat, lon) else {
+            continue;
+        };
+        if haversine_distance_km(pin.coords, coords) <= max_allowed_km {
+            return Some(coords);
+        }
+    }
+    None
 }
 
 pub fn search_store_products(

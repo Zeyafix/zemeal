@@ -1,16 +1,26 @@
+use std::time::Duration;
+
 use reqwest::blocking::Client;
 use serde::Deserialize;
 
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin};
+use crate::model::sanitize_text;
 
-const NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org/search";
+const NOMINATIM_SEARCH_URL: &str = "https://nominatim.openstreetmap.org/search";
+const NOMINATIM_REVERSE_URL: &str = "https://nominatim.openstreetmap.org/reverse";
+const REVERSE_TIMEOUT_SECS: u64 = 2;
 
 #[derive(Debug, Deserialize)]
 struct NominatimPlace {
     lat: String,
     lon: String,
     display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NominatimReversePlace {
+    display_name: Option<String>,
 }
 
 pub fn geocode_address(client: &Client, address: &str, radius_km: f64) -> Result<LocationPin> {
@@ -22,7 +32,7 @@ pub fn geocode_address(client: &Client, address: &str, radius_km: f64) -> Result
     }
 
     let response = client
-        .get(NOMINATIM_URL)
+        .get(NOMINATIM_SEARCH_URL)
         .header("Accept-Language", "ru")
         .query(&[("q", trimmed), ("format", "jsonv2"), ("limit", "1")])
         .send()?
@@ -45,4 +55,30 @@ pub fn geocode_address(client: &Client, address: &str, radius_km: f64) -> Result
 
     let coords = Coordinates::new(lat, lon)?;
     LocationPin::new(trimmed.to_owned(), first.display_name, coords, radius_km)
+}
+
+#[must_use]
+pub fn reverse_geocode(client: &Client, coords: Coordinates) -> Option<String> {
+    let lat_str = format!("{:.7}", coords.lat);
+    let lon_str = format!("{:.7}", coords.lon);
+    let response = client
+        .get(NOMINATIM_REVERSE_URL)
+        .timeout(Duration::from_secs(REVERSE_TIMEOUT_SECS))
+        .header("Accept-Language", "ru")
+        .query(&[
+            ("lat", lat_str.as_str()),
+            ("lon", lon_str.as_str()),
+            ("format", "jsonv2"),
+        ])
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?;
+
+    let parsed: NominatimReversePlace = response.json().ok()?;
+    parsed
+        .display_name
+        .as_deref()
+        .map(sanitize_text)
+        .filter(|name| !name.is_empty())
 }

@@ -10,7 +10,7 @@ use crate::model::{ProductOffer, Store, f64_rubles_to_kopecks, sanitize_text};
 
 const OPEN_PRICES_BASE: &str = "https://prices.openfoodfacts.org/api/v1";
 const MAX_LOCATIONS_TO_QUERY: usize = 10;
-const OPEN_PRICES_TIMEOUT_SECS: u64 = 5;
+const OPEN_PRICES_TIMEOUT_SECS: u64 = 3;
 
 #[derive(Debug, Deserialize)]
 struct LocationsPage {

@@ -4,6 +4,7 @@ pub mod render;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::thread;
 
 use chrono::Utc;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -21,7 +22,7 @@ use crate::providers::{
 };
 use crate::share::decode_cart;
 use crate::state::AppState;
-use crate::web::map::{click_to_coordinates, render_overlay_svg};
+use crate::web::map::{MapCamera, choose_zoom, click_to_coordinates, render_overlay_svg};
 use crate::web::render::{ViewContext, render_page};
 
 const MAX_POST_BODY_BYTES: u64 = 131_072;
@@ -30,11 +31,36 @@ const DEFAULT_SPB_LON: f64 = 30.261_357_2;
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://tile.openstreetmap.org data:; style-src 'unsafe-inline'; script-src 'none'; form-action 'self'; frame-ancestors 'self'";
 
 #[derive(Debug, Default)]
-struct FlashStore {
+struct UiSession {
+    camera: Option<MapCamera>,
     notice: Option<String>,
     error: Option<String>,
     reports: Vec<ProviderReport>,
     inspected_hash: Option<String>,
+}
+
+impl UiSession {
+    fn resolve_camera(&mut self, state: &AppState) -> MapCamera {
+        if let Some(cam) = self.camera {
+            return cam;
+        }
+        let initial = default_camera_for_state(state);
+        self.camera = Some(initial);
+        initial
+    }
+}
+
+fn default_camera_for_state(state: &AppState) -> MapCamera {
+    state.location.as_ref().map_or_else(
+        || MapCamera {
+            center: Coordinates {
+                lat: DEFAULT_SPB_LAT,
+                lon: DEFAULT_SPB_LON,
+            },
+            zoom: choose_zoom(DEFAULT_SPB_LAT, DEFAULT_RADIUS_KM),
+        },
+        MapCamera::for_pin,
+    )
 }
 
 pub fn serve(host: &str, port: u16, state_path: &Path) -> Result<()> {
@@ -53,9 +79,9 @@ pub fn serve(host: &str, port: u16, state_path: &Path) -> Result<()> {
         );
     }
 
-    let mut flash = FlashStore::default();
+    let mut session = UiSession::default();
     for request in server.incoming_requests() {
-        handle_request(request, state_path, &origin_url, &mut flash);
+        handle_request(request, state_path, &origin_url, &mut session);
     }
     Ok(())
 }
@@ -64,7 +90,7 @@ fn handle_request(
     mut request: Request,
     state_path: &Path,
     origin_url: &str,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) {
     let raw_url = request.url().to_owned();
     let (path, query_str) = raw_url
@@ -74,7 +100,7 @@ fn handle_request(
     let method = request.method().clone();
 
     if method == Method::Get && path == "/map-overlay.svg" {
-        serve_map_overlay(request, state_path);
+        serve_map_overlay(request, state_path, session);
         return;
     }
 
@@ -84,7 +110,7 @@ fn handle_request(
     }
 
     if method == Method::Get && path == "/" {
-        serve_index(request, state_path, origin_url, &query, flash);
+        serve_index(request, state_path, origin_url, &query, session);
         return;
     }
 
@@ -96,13 +122,13 @@ fn handle_request(
         let body = match read_bounded_body(&mut request) {
             Ok(bytes) => bytes,
             Err(err) => {
-                flash.error = Some(err.to_string());
+                session.error = Some(err.to_string());
                 respond_redirect(request, "/");
                 return;
             }
         };
         let form = parse_form_pairs(&body);
-        dispatch_post(path, &form, state_path, flash);
+        dispatch_post(path, &form, state_path, session);
         respond_redirect(request, "/");
         return;
     }
@@ -115,7 +141,7 @@ fn serve_index(
     state_path: &Path,
     origin_url: &str,
     query: &HashMap<String, String>,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) {
     let state = match AppState::load(state_path) {
         Ok(loaded) => loaded,
@@ -125,10 +151,11 @@ fn serve_index(
         }
     };
 
+    let camera = session.resolve_camera(&state);
     let inspected_raw = query
         .get("inspect_hash")
         .cloned()
-        .or_else(|| flash.inspected_hash.take());
+        .or_else(|| session.inspected_hash.take());
     let mut inspect_err = None;
     let inspected_cart = match inspected_raw.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match decode_cart(raw) {
@@ -142,9 +169,10 @@ fn serve_index(
     };
 
     let ctx = ViewContext {
-        notice: flash.notice.take(),
-        error: flash.error.take().or(inspect_err),
-        reports: std::mem::take(&mut flash.reports),
+        camera,
+        notice: session.notice.take(),
+        error: session.error.take().or(inspect_err),
+        reports: std::mem::take(&mut session.reports),
         store_filter: query.get("store").cloned().unwrap_or_default(),
         brand_filter: query.get("brand").cloned().unwrap_or_default(),
         catalog_only: query.get("catalog_only").is_some_and(|v| v == "1"),
@@ -157,20 +185,10 @@ fn serve_index(
     respond_html(request, 200, html);
 }
 
-fn serve_map_overlay(request: Request, state_path: &Path) {
+fn serve_map_overlay(request: Request, state_path: &Path, session: &mut UiSession) {
     let state = AppState::load(state_path).unwrap_or_default();
-    let center = state.location.as_ref().map_or(
-        Coordinates {
-            lat: DEFAULT_SPB_LAT,
-            lon: DEFAULT_SPB_LON,
-        },
-        |pin| pin.coords,
-    );
-    let radius_km = state
-        .location
-        .as_ref()
-        .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km);
-    let svg = render_overlay_svg(center, radius_km, &state.stores);
+    let camera = session.resolve_camera(&state);
+    let svg = render_overlay_svg(camera, state.location.as_ref(), &state.stores);
     let mut response = Response::from_string(svg).with_status_code(StatusCode(200));
     add_header(
         &mut response,
@@ -203,16 +221,20 @@ fn dispatch_post(
     path: &str,
     form: &HashMap<String, String>,
     state_path: &Path,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) {
     let outcome = match path {
-        "/location/set" => post_location_set(form, state_path, flash),
-        "/location/radius" => post_location_radius(form, state_path, flash),
-        "/location/map-click" => post_location_map_click(form, state_path, flash),
-        "/location/clear" => post_location_clear(state_path),
-        "/stores/refresh" => post_stores_refresh(state_path, flash),
+        "/location/set" => post_location_set(form, state_path, session),
+        "/location/coords" => post_location_coords(form, state_path, session),
+        "/location/radius" => post_location_radius(form, state_path, session),
+        "/location/map-click" => post_location_map_click(form, state_path, session),
+        "/location/clear" => post_location_clear(state_path, session),
+        "/map/pan" => post_map_pan(form, state_path, session),
+        "/map/zoom" => post_map_zoom(form, state_path, session),
+        "/map/center" => post_map_center(state_path, session),
+        "/stores/refresh" => post_stores_refresh(state_path, session),
         "/stores/clear" => post_stores_clear(state_path),
-        "/products/search" => post_products_search(form, state_path, flash),
+        "/products/search" => post_products_search(form, state_path, session),
         "/cart/add" => post_cart_add(form, state_path),
         "/cart/add-custom" => post_cart_add_custom(form, state_path),
         "/cart/set-qty" => post_cart_set_qty(form, state_path),
@@ -221,7 +243,7 @@ fn dispatch_post(
         "/cart/remove" => post_cart_remove(form, state_path),
         "/cart/clear" => post_cart_clear(state_path),
         "/cart/undo" => post_cart_undo(state_path),
-        "/cart/share-action" => post_cart_share_action(form, state_path, flash),
+        "/cart/share-action" => post_cart_share_action(form, state_path, session),
         "/price/set" => post_price_set(form, state_path),
         "/price/remove" => post_price_remove(form, state_path),
         _ => Err(ZemealError::InvalidInput(format!("unknown route `{path}`"))),
@@ -230,11 +252,11 @@ fn dispatch_post(
     match outcome {
         Ok(message) => {
             if !message.is_empty() {
-                flash.notice = Some(message);
+                session.notice = Some(message);
             }
         }
         Err(err) => {
-            flash.error = Some(err.to_string());
+            session.error = Some(err.to_string());
         }
     }
 }
@@ -242,7 +264,7 @@ fn dispatch_post(
 fn post_location_set(
     form: &HashMap<String, String>,
     state_path: &Path,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) -> Result<String> {
     let address = required_field(form, "address")?;
     let radius_km = parse_f64_or(form, "radius_km", DEFAULT_RADIUS_KM)?;
@@ -265,11 +287,12 @@ fn post_location_set(
     let (stores, reports) =
         discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices, &cached);
     let count = stores.len();
+    session.camera = Some(MapCamera::for_pin(&pin));
     state.location = Some(pin.clone());
     state.stores = stores;
     state.last_offers.clear();
     state.save(state_path)?;
-    flash.reports = reports;
+    session.reports = reports;
 
     Ok(format!(
         "Метка установлена ({}), найдено магазинов в {:.2} км: {count}",
@@ -277,10 +300,29 @@ fn post_location_set(
     ))
 }
 
+fn post_location_coords(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    session: &mut UiSession,
+) -> Result<String> {
+    let lat = parse_f64_required(form, "lat")?;
+    let lon = parse_f64_required(form, "lon")?;
+    let radius_km = parse_f64_or(form, "radius_km", DEFAULT_RADIUS_KM)?;
+    let coords = Coordinates::new(lat, lon)?;
+    validate_radius_km(radius_km)?;
+
+    let (pin, count) = place_pin_by_coords(coords, radius_km, state_path, session)?;
+    session.camera = Some(MapCamera::for_pin(&pin));
+    Ok(format!(
+        "Метка поставлена: {} ({:.5}, {:.5}); магазинов: {count}",
+        pin.display_name, coords.lat, coords.lon
+    ))
+}
+
 fn post_location_radius(
     form: &HashMap<String, String>,
     state_path: &Path,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) -> Result<String> {
     let km = parse_f64_or(form, "km", DEFAULT_RADIUS_KM)?;
     validate_radius_km(km)?;
@@ -298,11 +340,12 @@ fn post_location_radius(
         &state.stores,
     );
     let count = stores.len();
+    session.camera = Some(MapCamera::for_pin(&pin));
     state.location = Some(pin);
     state.stores = stores;
     state.last_offers.clear();
     state.save(state_path)?;
-    flash.reports = reports;
+    session.reports = reports;
 
     Ok(format!("Радиус обновлён до {km:.2} км, магазинов: {count}"))
 }
@@ -310,50 +353,117 @@ fn post_location_radius(
 fn post_location_map_click(
     form: &HashMap<String, String>,
     state_path: &Path,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) -> Result<String> {
-    let center_lat = parse_f64_required(form, "center_lat")?;
-    let center_lon = parse_f64_required(form, "center_lon")?;
+    let view_lat = parse_f64_required(form, "view_lat")?;
+    let view_lon = parse_f64_required(form, "view_lon")?;
     let click_x = parse_f64_required(form, "pt.x")?;
     let click_y = parse_f64_required(form, "pt.y")?;
     let radius_km = parse_f64_or(form, "radius_km", DEFAULT_RADIUS_KM)?;
-    let zoom: u8 = required_field(form, "zoom")?
+    let zoom: u8 = required_field(form, "view_zoom")?
         .parse()
         .map_err(|_| ZemealError::InvalidInput("invalid map zoom".to_owned()))?;
 
-    let center = Coordinates::new(center_lat, center_lon)?;
-    let clicked = click_to_coordinates(center, zoom, click_x, click_y)?;
-    let label = format!("Точка на карте ({:.5}, {:.5})", clicked.lat, clicked.lon);
-    let pin = LocationPin::new(label.clone(), label, clicked, radius_km)?;
+    let camera = MapCamera {
+        center: Coordinates::new(view_lat, view_lon)?,
+        zoom,
+    };
+    session.camera = Some(camera);
+    let clicked = click_to_coordinates(camera, click_x, click_y)?;
 
-    let mut state = AppState::load(state_path)?;
-    let client = build_http_client()?;
-    let (stores, reports) =
-        discover_nearby_stores(&client, &pin, &state.feeds, &state.manual_prices, &[]);
-    let count = stores.len();
-    state.location = Some(pin);
-    state.stores = stores;
-    state.last_offers.clear();
-    state.save(state_path)?;
-    flash.reports = reports;
-
+    let (pin, count) = place_pin_by_coords(clicked, radius_km, state_path, session)?;
     Ok(format!(
-        "Метка перенесена на {:.5}, {:.5}; найдено магазинов: {count}",
-        clicked.lat, clicked.lon
+        "Метка поставлена на карте: {} ({:.5}, {:.5}); найдено магазинов: {count}",
+        pin.display_name, clicked.lat, clicked.lon
     ))
 }
 
-fn post_location_clear(state_path: &Path) -> Result<String> {
+fn place_pin_by_coords(
+    coords: Coordinates,
+    radius_km: f64,
+    state_path: &Path,
+    session: &mut UiSession,
+) -> Result<(LocationPin, usize)> {
+    let fallback_label = format!("Точка ({:.5}, {:.5})", coords.lat, coords.lon);
+    let draft_pin = LocationPin::new(
+        fallback_label.clone(),
+        fallback_label.clone(),
+        coords,
+        radius_km,
+    )?;
+
+    let mut state = AppState::load(state_path)?;
+    let client = build_http_client()?;
+    let feeds_ref = &state.feeds;
+    let manual_ref = &state.manual_prices;
+
+    let (resolved_name, stores, reports) = thread::scope(|scope| {
+        let rev_handle = scope.spawn(|| nominatim::reverse_geocode(&client, coords));
+        let stores_handle =
+            scope.spawn(|| discover_nearby_stores(&client, &draft_pin, feeds_ref, manual_ref, &[]));
+        let name = rev_handle.join().ok().flatten();
+        let (found_stores, found_reports) = stores_handle
+            .join()
+            .unwrap_or_else(|_| (Vec::new(), Vec::new()));
+        (name, found_stores, found_reports)
+    });
+
+    let display_name = resolved_name.unwrap_or(fallback_label);
+    let pin = LocationPin::new(display_name.clone(), display_name, coords, radius_km)?;
+    let count = stores.len();
+    state.location = Some(pin.clone());
+    state.stores = stores;
+    state.last_offers.clear();
+    state.save(state_path)?;
+    session.reports = reports;
+    Ok((pin, count))
+}
+
+fn post_location_clear(state_path: &Path, session: &mut UiSession) -> Result<String> {
     let mut state = AppState::load(state_path)?;
     state.location = None;
     state.stores.clear();
     state.last_offers.clear();
     state.last_query = None;
     state.save(state_path)?;
+    session.camera = Some(default_camera_for_state(&state));
     Ok("Метка и кеш магазинов сброшены".to_owned())
 }
 
-fn post_stores_refresh(state_path: &Path, flash: &mut FlashStore) -> Result<String> {
+fn post_map_pan(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    session: &mut UiSession,
+) -> Result<String> {
+    let dx = parse_f64_or(form, "dx", 0.0)?;
+    let dy = parse_f64_or(form, "dy", 0.0)?;
+    let state = AppState::load(state_path)?;
+    let current = session.resolve_camera(&state);
+    session.camera = Some(current.pan_by_px(dx, dy)?);
+    Ok(String::new())
+}
+
+fn post_map_zoom(
+    form: &HashMap<String, String>,
+    state_path: &Path,
+    session: &mut UiSession,
+) -> Result<String> {
+    let delta: i8 = required_field(form, "delta")?
+        .parse()
+        .map_err(|_| ZemealError::InvalidInput("invalid zoom delta".to_owned()))?;
+    let state = AppState::load(state_path)?;
+    let current = session.resolve_camera(&state);
+    session.camera = Some(current.zoom_by(delta));
+    Ok(String::new())
+}
+
+fn post_map_center(state_path: &Path, session: &mut UiSession) -> Result<String> {
+    let state = AppState::load(state_path)?;
+    session.camera = Some(default_camera_for_state(&state));
+    Ok(String::new())
+}
+
+fn post_stores_refresh(state_path: &Path, session: &mut UiSession) -> Result<String> {
     let mut state = AppState::load(state_path)?;
     let pin = state.location.clone().ok_or(ZemealError::LocationNotSet)?;
     let client = build_http_client()?;
@@ -367,7 +477,7 @@ fn post_stores_refresh(state_path: &Path, flash: &mut FlashStore) -> Result<Stri
     let count = stores.len();
     state.stores = stores;
     state.save(state_path)?;
-    flash.reports = reports;
+    session.reports = reports;
     Ok(format!("Список магазинов обновлён: {count}"))
 }
 
@@ -383,7 +493,7 @@ fn post_stores_clear(state_path: &Path) -> Result<String> {
 fn post_products_search(
     form: &HashMap<String, String>,
     state_path: &Path,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) -> Result<String> {
     let query_text = sanitize_text(&required_field(form, "query")?);
     if query_text.is_empty() {
@@ -428,7 +538,7 @@ fn post_products_search(
     state.last_query = Some(query_text.clone());
     state.last_offers = offers;
     state.save(state_path)?;
-    flash.reports = reports;
+    session.reports = reports;
 
     Ok(format!(
         "По запросу «{query_text}» найдено предложений: {count}"
@@ -536,7 +646,7 @@ fn post_cart_undo(state_path: &Path) -> Result<String> {
 fn post_cart_share_action(
     form: &HashMap<String, String>,
     state_path: &Path,
-    flash: &mut FlashStore,
+    session: &mut UiSession,
 ) -> Result<String> {
     let hash = required_field(form, "hash")?;
     let op = form.get("op").map_or("inspect", String::as_str);
@@ -544,7 +654,7 @@ fn post_cart_share_action(
 
     let decoded = decode_cart(&hash)?;
     if op == "inspect" {
-        flash.inspected_hash = Some(hash);
+        session.inspected_hash = Some(hash);
         return Ok(format!(
             "Предпросмотр хеша: {} позиций (текущая корзина не изменена)",
             decoded.items.len()
@@ -560,6 +670,7 @@ fn post_cart_share_action(
     let mut state = AppState::load(state_path)?;
     let count = state.cart.apply_import(decoded.items, mode);
     if apply_location && let Some(pin) = decoded.location {
+        session.camera = Some(MapCamera::for_pin(&pin));
         state.location = Some(pin);
     }
     state.save(state_path)?;

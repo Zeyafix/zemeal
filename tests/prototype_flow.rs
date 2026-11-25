@@ -14,7 +14,7 @@ use zemeal::model::{
 };
 use zemeal::providers::{OfferSort, compare_offers_by_store, finalize_offers, local_feed};
 use zemeal::share::{decode_cart, encode_cart};
-use zemeal::web::map::{MAP_HEIGHT, MAP_WIDTH, build_viewport, click_to_coordinates};
+use zemeal::web::map::{MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport, click_to_coordinates};
 use zemeal::web::render::escape_html;
 
 fn sample_test_pin() -> Result<LocationPin> {
@@ -288,18 +288,23 @@ fn share_hash_rejects_tampering_and_zip_bombs() -> Result<()> {
 
 #[test]
 fn web_map_center_click_preserves_coordinates_and_html_escapes_scripts() -> Result<()> {
-    let center = Coordinates::new(59.847_993_4, 30.261_357_2)?;
-    let viewport = build_viewport(center, DEFAULT_RADIUS_KM);
+    let pin = sample_test_pin()?;
+    let camera = MapCamera::for_pin(&pin);
+    let viewport = build_viewport(camera);
     assert_ne!(viewport.tiles.len(), 0);
 
     let clicked = click_to_coordinates(
-        center,
-        viewport.zoom,
+        camera,
         f64::from(MAP_WIDTH) * 0.5,
         f64::from(MAP_HEIGHT) * 0.5,
     )?;
-    assert!((clicked.lat - center.lat).abs() < 0.000_1);
-    assert!((clicked.lon - center.lon).abs() < 0.000_1);
+    assert!((clicked.lat - pin.coords.lat).abs() < 0.000_1);
+    assert!((clicked.lon - pin.coords.lon).abs() < 0.000_1);
+
+    let zoomed = camera.zoom_by(2);
+    assert_eq!(zoomed.zoom, camera.zoom + 2);
+    let panned = zoomed.pan_by_px(100.0, 0.0)?;
+    assert!(panned.center.lon > zoomed.center.lon);
 
     let escaped = escape_html("<script>alert(\"xss\" & '1')</script>");
     assert_eq!(

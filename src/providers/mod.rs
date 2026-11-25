@@ -5,11 +5,12 @@ pub mod open_prices;
 pub mod overpass;
 
 use std::collections::{BTreeMap, HashSet};
+use std::thread;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
 
-use crate::error::Result;
+use crate::error::{Result, ZemealError};
 use crate::geo::LocationPin;
 use crate::model::{
     CatalogCapability, LocalFeed, ManualPrice, ProductOffer, ProviderReport, Store,
@@ -53,75 +54,24 @@ pub fn discover_nearby_stores(
     let mut reports = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    match lenta_mcp::resolve_nearby_stores(client, pin) {
-        Ok(found) => {
-            let count = found.len();
-            for store in found {
-                if seen_ids.insert(store.id.clone()) {
-                    stores.push(store);
-                }
-            }
-            reports.push(ProviderReport {
-                provider: "lenta-mcp".to_owned(),
-                stores_found: count,
-                offers_found: 0,
-                warning: None,
-            });
-        }
-        Err(err) => {
-            let kept = retain_cached_by_source(
-                cached_stores,
-                StoreSource::LentaMcp,
-                pin,
-                feeds,
-                manual_prices,
-                &mut seen_ids,
-                &mut stores,
-            );
-            reports.push(ProviderReport {
-                provider: "lenta-mcp".to_owned(),
-                stores_found: kept,
-                offers_found: 0,
-                warning: Some(format!("{err} (retained {kept} cached)")),
-            });
-        }
-    }
-
-    match overpass::fetch_nearby_stores(client, pin) {
-        Ok(found) => {
-            let count = found.len();
-            for mut store in found {
-                if local_feed::store_has_local_catalog(&store, feeds, manual_prices) {
-                    store.capability = CatalogCapability::LocalCatalog;
-                }
-                if seen_ids.insert(store.id.clone()) {
-                    stores.push(store);
-                }
-            }
-            reports.push(ProviderReport {
-                provider: "osm-overpass".to_owned(),
-                stores_found: count,
-                offers_found: 0,
-                warning: None,
-            });
-        }
-        Err(err) => {
-            let kept = retain_cached_by_source(
-                cached_stores,
-                StoreSource::OsmOverpass,
-                pin,
-                feeds,
-                manual_prices,
-                &mut seen_ids,
-                &mut stores,
-            );
-            reports.push(ProviderReport {
-                provider: "osm-overpass".to_owned(),
-                stores_found: kept,
-                offers_found: 0,
-                warning: Some(format!("{err} (retained {kept} cached)")),
-            });
-        }
+    let (lenta_res, overpass_res) = run_remote_store_discovery(client, pin);
+    {
+        let mut target = MergeTarget {
+            pin,
+            feeds,
+            manual_prices,
+            cached_stores,
+            seen_ids: &mut seen_ids,
+            stores: &mut stores,
+            reports: &mut reports,
+        };
+        merge_provider_stores(lenta_res, StoreSource::LentaMcp, "lenta-mcp", &mut target);
+        merge_provider_stores(
+            overpass_res,
+            StoreSource::OsmOverpass,
+            "osm-overpass",
+            &mut target,
+        );
     }
 
     let feed_stores = local_feed::stores_from_feeds(feeds, pin);
@@ -149,31 +99,99 @@ pub fn discover_nearby_stores(
     (stores, reports)
 }
 
-fn retain_cached_by_source(
-    cached_stores: &[Store],
-    source: StoreSource,
+fn run_remote_store_discovery(
+    client: &Client,
     pin: &LocationPin,
-    feeds: &[LocalFeed],
-    manual_prices: &[ManualPrice],
-    seen_ids: &mut HashSet<String>,
-    out: &mut Vec<Store>,
-) -> usize {
+) -> (Result<Vec<Store>>, Result<Vec<Store>>) {
+    thread::scope(|scope| {
+        let lenta_handle = scope.spawn(|| lenta_mcp::resolve_nearby_stores(client, pin));
+        let overpass_handle = scope.spawn(|| overpass::fetch_nearby_stores(client, pin));
+        let lenta_out = lenta_handle.join().unwrap_or_else(|_| {
+            Err(ZemealError::Provider {
+                provider: "lenta-mcp".to_owned(),
+                message: "worker thread failed".to_owned(),
+            })
+        });
+        let overpass_out = overpass_handle.join().unwrap_or_else(|_| {
+            Err(ZemealError::Provider {
+                provider: "osm-overpass".to_owned(),
+                message: "worker thread failed".to_owned(),
+            })
+        });
+        (lenta_out, overpass_out)
+    })
+}
+
+struct MergeTarget<'a> {
+    pin: &'a LocationPin,
+    feeds: &'a [LocalFeed],
+    manual_prices: &'a [ManualPrice],
+    cached_stores: &'a [Store],
+    seen_ids: &'a mut HashSet<String>,
+    stores: &'a mut Vec<Store>,
+    reports: &'a mut Vec<ProviderReport>,
+}
+
+fn merge_provider_stores(
+    outcome: Result<Vec<Store>>,
+    source: StoreSource,
+    provider_name: &str,
+    target: &mut MergeTarget<'_>,
+) {
+    match outcome {
+        Ok(found) => {
+            let count = found.len();
+            for mut store in found {
+                if source == StoreSource::OsmOverpass
+                    && local_feed::store_has_local_catalog(
+                        &store,
+                        target.feeds,
+                        target.manual_prices,
+                    )
+                {
+                    store.capability = CatalogCapability::LocalCatalog;
+                }
+                if target.seen_ids.insert(store.id.clone()) {
+                    target.stores.push(store);
+                }
+            }
+            target.reports.push(ProviderReport {
+                provider: provider_name.to_owned(),
+                stores_found: count,
+                offers_found: 0,
+                warning: None,
+            });
+        }
+        Err(err) => {
+            let kept = retain_cached_by_source(source, target);
+            target.reports.push(ProviderReport {
+                provider: provider_name.to_owned(),
+                stores_found: kept,
+                offers_found: 0,
+                warning: Some(format!("{err} (retained {kept} cached)")),
+            });
+        }
+    }
+}
+
+fn retain_cached_by_source(source: StoreSource, target: &mut MergeTarget<'_>) -> usize {
     let mut kept = 0usize;
-    for store in cached_stores {
-        if store.source != source || store.distance_km > pin.radius_km {
+    for store in target.cached_stores {
+        if store.source != source || store.distance_km > target.pin.radius_km {
             continue;
         }
         let mut cloned = store.clone();
         if source == StoreSource::OsmOverpass {
             cloned.capability =
-                if local_feed::store_has_local_catalog(&cloned, feeds, manual_prices) {
+                if local_feed::store_has_local_catalog(&cloned, target.feeds, target.manual_prices)
+                {
                     CatalogCapability::LocalCatalog
                 } else {
                     CatalogCapability::DiscoveryOnly
                 };
         }
-        if seen_ids.insert(cloned.id.clone()) {
-            out.push(cloned);
+        if target.seen_ids.insert(cloned.id.clone()) {
+            target.stores.push(cloned);
             kept += 1;
         }
     }
@@ -195,65 +213,39 @@ pub fn aggregate_offers(
         .cloned()
         .collect();
 
-    let mut offers = Vec::new();
-    let mut reports = Vec::new();
-
-    let mut lenta_offers_count = 0usize;
-    let mut lenta_stores_count = 0usize;
-    let mut lenta_warnings = Vec::new();
-    for store in scoped_stores
+    let lenta_stores: Vec<&Store> = scoped_stores
         .iter()
         .filter(|store| store.source == StoreSource::LentaMcp)
-    {
-        lenta_stores_count += 1;
-        match lenta_mcp::search_store_products(client, store, query.text) {
-            Ok(found) => {
-                lenta_offers_count += found.len();
-                offers.extend(found);
-            }
-            Err(err) => {
-                lenta_warnings.push(format!("{}: {err}", store.id));
-            }
-        }
-    }
-    reports.push(ProviderReport {
-        provider: "lenta-mcp".to_owned(),
-        stores_found: lenta_stores_count,
-        offers_found: lenta_offers_count,
-        warning: if lenta_warnings.is_empty() {
-            None
-        } else {
-            Some(lenta_warnings.join("; "))
-        },
-    });
-
+        .collect();
     let has_osm_scope = scoped_stores
         .iter()
         .any(|store| store.source == StoreSource::OsmOverpass);
-    if has_osm_scope || query.store_filter.is_none() {
-        match open_prices::search_nearby_prices(client, pin, &scoped_stores, query.text) {
-            Ok(found) => {
-                let count = found.len();
-                offers.extend(found);
-                reports.push(ProviderReport {
-                    provider: "open-prices".to_owned(),
-                    stores_found: scoped_stores
-                        .iter()
-                        .filter(|store| store.source == StoreSource::OsmOverpass)
-                        .count(),
-                    offers_found: count,
-                    warning: None,
-                });
-            }
-            Err(err) => {
-                reports.push(ProviderReport {
-                    provider: "open-prices".to_owned(),
-                    stores_found: 0,
-                    offers_found: 0,
-                    warning: Some(err.to_string()),
-                });
-            }
-        }
+    let query_open_prices = has_osm_scope || query.store_filter.is_none();
+
+    let (lenta_outcomes, open_prices_outcome) = run_remote_offer_search(
+        client,
+        pin,
+        &scoped_stores,
+        &lenta_stores,
+        query.text,
+        query_open_prices,
+    );
+
+    let mut offers = Vec::new();
+    let mut reports = Vec::new();
+    collect_lenta_outcomes(
+        lenta_stores.len(),
+        lenta_outcomes,
+        &mut offers,
+        &mut reports,
+    );
+
+    if let Some(op_result) = open_prices_outcome {
+        let osm_count = scoped_stores
+            .iter()
+            .filter(|store| store.source == StoreSource::OsmOverpass)
+            .count();
+        collect_open_prices_outcome(osm_count, op_result, &mut offers, &mut reports);
     }
 
     let local_offers =
@@ -269,6 +261,117 @@ pub fn aggregate_offers(
 
     finalize_offers(&mut offers, query.sort);
     (offers, reports)
+}
+
+type LentaSearchOutcome<'a> = (&'a str, Result<Vec<ProductOffer>>);
+
+fn run_remote_offer_search<'a>(
+    client: &Client,
+    pin: &LocationPin,
+    scoped_stores: &[Store],
+    lenta_stores: &[&'a Store],
+    query_text: &str,
+    query_open_prices: bool,
+) -> (
+    Vec<LentaSearchOutcome<'a>>,
+    Option<Result<Vec<ProductOffer>>>,
+) {
+    thread::scope(|scope| {
+        let mut lenta_handles = Vec::with_capacity(lenta_stores.len());
+        for &store in lenta_stores {
+            lenta_handles.push(scope.spawn(move || {
+                (
+                    store.id.as_str(),
+                    lenta_mcp::search_store_products(client, store, query_text),
+                )
+            }));
+        }
+        let op_handle = query_open_prices.then(|| {
+            scope
+                .spawn(|| open_prices::search_nearby_prices(client, pin, scoped_stores, query_text))
+        });
+
+        let lenta_results: Vec<_> = lenta_handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    (
+                        "lenta",
+                        Err(ZemealError::Provider {
+                            provider: "lenta-mcp".to_owned(),
+                            message: "worker thread failed".to_owned(),
+                        }),
+                    )
+                })
+            })
+            .collect();
+        let op_result = op_handle.map(|handle| {
+            handle.join().unwrap_or_else(|_| {
+                Err(ZemealError::Provider {
+                    provider: "open-prices".to_owned(),
+                    message: "worker thread failed".to_owned(),
+                })
+            })
+        });
+        (lenta_results, op_result)
+    })
+}
+
+fn collect_lenta_outcomes(
+    stores_count: usize,
+    outcomes: Vec<LentaSearchOutcome<'_>>,
+    offers: &mut Vec<ProductOffer>,
+    reports: &mut Vec<ProviderReport>,
+) {
+    let mut offers_count = 0usize;
+    let mut warnings = Vec::new();
+    for (store_id, outcome) in outcomes {
+        match outcome {
+            Ok(found) => {
+                offers_count += found.len();
+                offers.extend(found);
+            }
+            Err(err) => warnings.push(format!("{store_id}: {err}")),
+        }
+    }
+    reports.push(ProviderReport {
+        provider: "lenta-mcp".to_owned(),
+        stores_found: stores_count,
+        offers_found: offers_count,
+        warning: if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        },
+    });
+}
+
+fn collect_open_prices_outcome(
+    osm_count: usize,
+    outcome: Result<Vec<ProductOffer>>,
+    offers: &mut Vec<ProductOffer>,
+    reports: &mut Vec<ProviderReport>,
+) {
+    match outcome {
+        Ok(found) => {
+            let count = found.len();
+            offers.extend(found);
+            reports.push(ProviderReport {
+                provider: "open-prices".to_owned(),
+                stores_found: osm_count,
+                offers_found: count,
+                warning: None,
+            });
+        }
+        Err(err) => {
+            reports.push(ProviderReport {
+                provider: "open-prices".to_owned(),
+                stores_found: 0,
+                offers_found: 0,
+                warning: Some(err.to_string()),
+            });
+        }
+    }
 }
 
 pub fn finalize_offers(offers: &mut [ProductOffer], sort: OfferSort) {

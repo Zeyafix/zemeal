@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::thread;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -8,12 +9,11 @@ use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{CatalogCapability, Store, StoreSource, sanitize_text};
 
-const OVERPASS_ENDPOINTS: [&str; 3] = [
+const OVERPASS_ENDPOINTS: [&str; 2] = [
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
 ];
-const OVERPASS_REQUEST_TIMEOUT_SECS: u64 = 6;
+const OVERPASS_REQUEST_TIMEOUT_SECS: u64 = 4;
 
 #[derive(Debug, Deserialize)]
 struct OverpassResponse {
@@ -42,34 +42,33 @@ struct OverpassElement {
 pub fn fetch_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Store>> {
     let radius_m = format!("{:.0}", pin.radius_km * 1000.0);
     let query = format!(
-        "[out:json][timeout:10];(node[\"shop\"~\"supermarket|convenience|greengrocer|bakery|butcher|dairy\"](around:{radius_m},{lat},{lon});way[\"shop\"~\"supermarket|convenience|greengrocer|bakery|butcher|dairy\"](around:{radius_m},{lat},{lon}););out center 250;",
+        "[out:json][timeout:4];(node[\"shop\"~\"supermarket|convenience|greengrocer|bakery|butcher|dairy\"](around:{radius_m},{lat},{lon});way[\"shop\"~\"supermarket|convenience|greengrocer|bakery|butcher|dairy\"](around:{radius_m},{lat},{lon}););out center 250;",
         lat = pin.coords.lat,
         lon = pin.coords.lon
     );
 
-    let mut errors = Vec::new();
-    for endpoint in OVERPASS_ENDPOINTS {
-        let attempt = client
-            .post(endpoint)
-            .timeout(Duration::from_secs(OVERPASS_REQUEST_TIMEOUT_SECS))
-            .form(&[("data", query.as_str())])
-            .send();
+    let results: Vec<std::result::Result<Vec<Store>, String>> = thread::scope(|scope| {
+        let query_ref = query.as_str();
+        let mut handles = Vec::with_capacity(OVERPASS_ENDPOINTS.len());
+        for &endpoint in &OVERPASS_ENDPOINTS {
+            handles
+                .push(scope.spawn(move || query_single_endpoint(client, endpoint, query_ref, pin)));
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("overpass worker thread failed".to_owned()))
+            })
+            .collect()
+    });
 
-        match attempt {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(ok_resp) => match ok_resp.json::<OverpassResponse>() {
-                    Ok(parsed) => return Ok(map_elements(parsed.elements, pin)),
-                    Err(err) => {
-                        errors.push(format!("{endpoint}: {err}"));
-                    }
-                },
-                Err(err) => {
-                    errors.push(format!("{endpoint}: {err}"));
-                }
-            },
-            Err(err) => {
-                errors.push(format!("{endpoint}: {err}"));
-            }
+    let mut errors = Vec::new();
+    for outcome in results {
+        match outcome {
+            Ok(stores) => return Ok(stores),
+            Err(err) => errors.push(err),
         }
     }
 
@@ -77,6 +76,27 @@ pub fn fetch_nearby_stores(client: &Client, pin: &LocationPin) -> Result<Vec<Sto
         provider: "osm-overpass".to_owned(),
         message: errors.join(" | "),
     })
+}
+
+fn query_single_endpoint(
+    client: &Client,
+    endpoint: &str,
+    query: &str,
+    pin: &LocationPin,
+) -> std::result::Result<Vec<Store>, String> {
+    let resp = client
+        .post(endpoint)
+        .timeout(Duration::from_secs(OVERPASS_REQUEST_TIMEOUT_SECS))
+        .form(&[("data", query)])
+        .send()
+        .map_err(|err| format!("{endpoint}: {err}"))?;
+    let ok_resp = resp
+        .error_for_status()
+        .map_err(|err| format!("{endpoint}: {err}"))?;
+    let parsed = ok_resp
+        .json::<OverpassResponse>()
+        .map_err(|err| format!("{endpoint}: {err}"))?;
+    Ok(map_elements(parsed.elements, pin))
 }
 
 fn map_elements(elements: Vec<OverpassElement>, pin: &LocationPin) -> Vec<Store> {

@@ -9,13 +9,14 @@ use crate::model::{
 use crate::providers::compare_offers_by_store;
 use crate::share::{DecodedSharedCart, encode_cart};
 use crate::state::AppState;
-use crate::web::map::{MAP_HEIGHT, MAP_WIDTH, build_viewport};
+use crate::web::map::{MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport};
 
 const DEFAULT_SPB_LAT: f64 = 59.847_993_4;
 const DEFAULT_SPB_LON: f64 = 30.261_357_2;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ViewContext {
+    pub camera: MapCamera,
     pub notice: Option<String>,
     pub error: Option<String>,
     pub reports: Vec<ProviderReport>,
@@ -61,7 +62,7 @@ pub fn render_page(state: &AppState, ctx: &ViewContext) -> String {
 
     html.push_str("<main class=\"layout\">");
     html.push_str("<section class=\"col-main\">");
-    render_location_card(&mut html, state);
+    render_location_card(&mut html, state, ctx.camera);
     render_products_card(&mut html, state, ctx);
     render_stores_card(&mut html, state, ctx);
     html.push_str("</section>");
@@ -122,7 +123,7 @@ fn render_banners(html: &mut String, ctx: &ViewContext) {
     }
 }
 
-fn render_location_card(html: &mut String, state: &AppState) {
+fn render_location_card(html: &mut String, state: &AppState, camera: MapCamera) {
     let default_addr = state.location.as_ref().map_or(
         "Санкт-Петербург, улица Подводника Кузьмина, 12",
         |pin| pin.query.as_str(),
@@ -162,7 +163,8 @@ fn render_location_card(html: &mut String, state: &AppState) {
         );
     }
 
-    render_map_widget(html, state);
+    render_map_widget(html, state, camera);
+    render_coords_form(html, state);
     html.push_str("</div>");
 }
 
@@ -183,30 +185,47 @@ fn render_radius_presets(html: &mut String, pin: &LocationPin) {
     html.push_str("</div>");
 }
 
-fn render_map_widget(html: &mut String, state: &AppState) {
-    let center = state.location.as_ref().map_or(
-        Coordinates {
-            lat: DEFAULT_SPB_LAT,
-            lon: DEFAULT_SPB_LON,
-        },
-        |pin| pin.coords,
-    );
+fn render_map_widget(html: &mut String, state: &AppState, camera: MapCamera) {
     let radius_km = state
         .location
         .as_ref()
         .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km);
-    let viewport = build_viewport(center, radius_km);
+    let viewport = build_viewport(camera);
+    let pin_tag = state.location.as_ref().map_or_else(
+        || "none".to_owned(),
+        |pin| {
+            format!(
+                "{:.5}_{:.5}_{:.2}",
+                pin.coords.lat, pin.coords.lon, pin.radius_km
+            )
+        },
+    );
     let cache_bust = format!(
-        "{:.5}_{:.5}_{:.2}_{}",
-        center.lat,
-        center.lon,
-        radius_km,
+        "{:.5}_{:.5}_{}_{}_{}",
+        camera.center.lat,
+        camera.center.lon,
+        camera.zoom,
+        pin_tag,
         state.stores.len()
     );
 
     let _res = write!(
         html,
-        "<div class=\"map-wrap\"><div class=\"map-stage\" style=\"width:{MAP_WIDTH}px;height:{MAP_HEIGHT}px;\">"
+        "<div class=\"map-wrap\">\
+        <div class=\"map-toolbar\">\
+        <span class=\"pill pill-blue\">Кликните в любую точку карты, чтобы поставить метку</span>\
+        <div class=\"btn-group\">\
+        <form method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"-160\"><input type=\"hidden\" name=\"dy\" value=\"0\"><button class=\"btn btn-ghost btn-xs\" type=\"submit\" title=\"Сдвинуть влево\">←</button></form>\
+        <form method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"0\"><input type=\"hidden\" name=\"dy\" value=\"-120\"><button class=\"btn btn-ghost btn-xs\" type=\"submit\" title=\"Сдвинуть вверх\">↑</button></form>\
+        <form method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"0\"><input type=\"hidden\" name=\"dy\" value=\"120\"><button class=\"btn btn-ghost btn-xs\" type=\"submit\" title=\"Сдвинуть вниз\">↓</button></form>\
+        <form method=\"post\" action=\"/map/pan\"><input type=\"hidden\" name=\"dx\" value=\"160\"><input type=\"hidden\" name=\"dy\" value=\"0\"><button class=\"btn btn-ghost btn-xs\" type=\"submit\" title=\"Сдвинуть вправо\">→</button></form>\
+        <form method=\"post\" action=\"/map/zoom\"><input type=\"hidden\" name=\"delta\" value=\"-1\"><button class=\"btn btn-ghost btn-xs\" type=\"submit\" title=\"Отдалить\">−</button></form>\
+        <span class=\"pill\">z{}</span>\
+        <form method=\"post\" action=\"/map/zoom\"><input type=\"hidden\" name=\"delta\" value=\"1\"><button class=\"btn btn-ghost btn-xs\" type=\"submit\" title=\"Приблизить\">+</button></form>\
+        <form method=\"post\" action=\"/map/center\"><button class=\"btn btn-ghost btn-xs\" type=\"submit\">К метке</button></form>\
+        </div></div>\
+        <div class=\"map-stage\" style=\"width:{MAP_WIDTH}px;height:{MAP_HEIGHT}px;\">",
+        camera.zoom
     );
     for tile in &viewport.tiles {
         let _res = write!(
@@ -218,11 +237,11 @@ fn render_map_widget(html: &mut String, state: &AppState) {
     let _res = write!(
         html,
         "<form class=\"map-click-form\" method=\"post\" action=\"/location/map-click\">\
-        <input type=\"hidden\" name=\"center_lat\" value=\"{:.7}\">\
-        <input type=\"hidden\" name=\"center_lon\" value=\"{:.7}\">\
-        <input type=\"hidden\" name=\"zoom\" value=\"{}\">\
+        <input type=\"hidden\" name=\"view_lat\" value=\"{:.7}\">\
+        <input type=\"hidden\" name=\"view_lon\" value=\"{:.7}\">\
+        <input type=\"hidden\" name=\"view_zoom\" value=\"{}\">\
         <input type=\"hidden\" name=\"radius_km\" value=\"{:.2}\">\
-        <input class=\"map-overlay-input\" type=\"image\" name=\"pt\" src=\"/map-overlay.svg?v={}\" width=\"{MAP_WIDTH}\" height=\"{MAP_HEIGHT}\" alt=\"Кликните по карте, чтобы переставить метку\">\
+        <input class=\"map-overlay-input\" type=\"image\" name=\"pt\" src=\"/map-overlay.svg?v={}\" width=\"{MAP_WIDTH}\" height=\"{MAP_HEIGHT}\" alt=\"Кликните по карте, чтобы поставить метку\">\
         </form>\
         <span class=\"map-attr\">© OpenStreetMap contributors</span>\
         </div>\
@@ -231,9 +250,34 @@ fn render_map_widget(html: &mut String, state: &AppState) {
         <span><i class=\"dot dot-green\"></i>Живой каталог (API)</span>\
         <span><i class=\"dot dot-amber\"></i>Локальные цены</span>\
         <span><i class=\"dot dot-slate\"></i>Найден в OSM</span>\
-        <span class=\"muted\">Клик по карте переносит метку</span>\
         </div></div>",
-        center.lat, center.lon, viewport.zoom, radius_km, cache_bust
+        camera.center.lat, camera.center.lon, camera.zoom, radius_km, cache_bust
+    );
+}
+
+fn render_coords_form(html: &mut String, state: &AppState) {
+    let coords = state.location.as_ref().map_or(
+        Coordinates {
+            lat: DEFAULT_SPB_LAT,
+            lon: DEFAULT_SPB_LON,
+        },
+        |pin| pin.coords,
+    );
+    let radius_km = state
+        .location
+        .as_ref()
+        .map_or(DEFAULT_RADIUS_KM, |pin| pin.radius_km);
+
+    let _res = write!(
+        html,
+        "<details class=\"subpanel\"><summary>Или указать точные координаты вручную (lat / lon)</summary>\
+        <form class=\"form-row\" method=\"post\" action=\"/location/coords\" style=\"margin-top:8px;\">\
+        <label class=\"field field-md\"><span>Широта (lat)</span><input type=\"text\" name=\"lat\" value=\"{:.6}\" required></label>\
+        <label class=\"field field-md\"><span>Долгота (lon)</span><input type=\"text\" name=\"lon\" value=\"{:.6}\" required></label>\
+        <label class=\"field field-sm\"><span>Радиус (км)</span><input type=\"number\" name=\"radius_km\" value=\"{radius_km:.1}\" min=\"0.1\" max=\"50\" step=\"0.1\" required></label>\
+        <button class=\"btn btn-primary btn-sm\" type=\"submit\">Поставить точку</button>\
+        </form></details>",
+        coords.lat, coords.lon
     );
 }
 
@@ -779,10 +823,13 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 .strike{font-size:.76rem;color:#94a3b8;text-decoration:line-through}\
 .loc-meta{margin:6px 0 10px;font-size:.84rem}\
 .map-wrap{display:flex;flex-direction:column;gap:8px;align-items:flex-start;overflow-x:auto}\
-.map-stage{position:relative;border-radius:10px;overflow:hidden;border:1px solid #cbd5e1;background:#e2e8f0;flex-shrink:0}\
+.map-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;width:520px;max-width:100%}\
+.map-toolbar form{margin:0}\
+.map-stage{position:relative;border-radius:10px;overflow:hidden;border:2px solid #cbd5e1;background:#e2e8f0;flex-shrink:0;transition:border-color .15s,box-shadow .15s}\
+.map-stage:hover{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,.15)}\
 .map-tile{position:absolute;display:block;pointer-events:none;user-select:none}\
 .map-click-form{position:absolute;inset:0;margin:0}\
-.map-overlay-input{display:block;width:100%;height:100%;cursor:crosshair;background:transparent}\
+.map-overlay-input{display:block;width:100%;height:100%;cursor:crosshair;background:transparent;border:0;padding:0}\
 .map-attr{position:absolute;right:6px;bottom:6px;background:rgba(255,255,255,.85);padding:2px 6px;border-radius:4px;font-size:.7rem;color:#334155;pointer-events:none}\
 .map-legend{display:flex;flex-wrap:wrap;gap:12px;font-size:.78rem;align-items:center}\
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:middle}\
