@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, ZemealError};
-use crate::model::{ProductCategory, ProductOffer, Store, sanitize_text};
+use crate::model::{ProductCategory, ProductOffer, Store, sanitize_https_url, sanitize_text};
 
 const MAX_UNDO_HISTORY: usize = 50;
 
@@ -34,6 +34,8 @@ pub struct CartItem {
     pub category: Option<ProductCategory>,
     #[serde(default)]
     pub is_weight: bool,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 impl CartItem {
@@ -117,6 +119,9 @@ impl Cart {
             existing.price_kopecks = offer.price_kopecks;
             existing.regular_price_kopecks = offer.regular_price_kopecks;
             existing.is_weight = offer.is_weight;
+            if existing.image_url.is_none() {
+                existing.image_url = offer.image_url.as_deref().and_then(sanitize_https_url);
+            }
             if existing.category.is_none() {
                 existing.category = Some(offer.effective_category());
             }
@@ -151,6 +156,7 @@ impl Cart {
             note: cleaned_note,
             category: Some(offer.effective_category()),
             is_weight: offer.is_weight,
+            image_url: offer.image_url.as_deref().and_then(sanitize_https_url),
         });
 
         Ok(item_id)
@@ -199,6 +205,7 @@ impl Cart {
             note: cleaned_note,
             category: Some(resolved_category),
             is_weight: false,
+            image_url: None,
         });
 
         Ok(item_id)
@@ -269,6 +276,10 @@ impl Cart {
                         existing.quantity = existing.quantity.saturating_add(item.quantity);
                         existing.price_kopecks = item.price_kopecks;
                         existing.regular_price_kopecks = item.regular_price_kopecks;
+                        if existing.image_url.is_none() {
+                            existing.image_url =
+                                item.image_url.as_deref().and_then(sanitize_https_url);
+                        }
                     } else {
                         item.id = self.allocate_item_id();
                         self.items.push(item);

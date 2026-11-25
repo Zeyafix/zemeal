@@ -899,7 +899,7 @@ fn render_cart_card(html: &mut String, state: &AppState, ctx: &ViewContext) {
             escape_html(&reset_href)
         );
     } else {
-        render_cart_category_groups(html, &visible_items, ctx);
+        render_cart_category_groups(html, &visible_items, &state.last_offers, ctx);
     }
 
     render_cart_custom_add(html, state, ctx);
@@ -955,7 +955,12 @@ fn render_cart_store_chips(html: &mut String, items: &[CartItem], ctx: &ViewCont
     html.push_str("</div>");
 }
 
-fn render_cart_category_groups(html: &mut String, items: &[&CartItem], ctx: &ViewContext) {
+fn render_cart_category_groups(
+    html: &mut String,
+    items: &[&CartItem],
+    last_offers: &[ProductOffer],
+    ctx: &ViewContext,
+) {
     if items.is_empty() {
         return;
     }
@@ -978,19 +983,37 @@ fn render_cart_category_groups(html: &mut String, items: &[&CartItem], ctx: &Vie
             escape_html(&format_kopecks(subtotal_kopecks))
         );
         for item in group_items {
-            render_cart_item_row(html, item, ctx);
+            render_cart_item_row(html, item, last_offers, ctx);
         }
         html.push_str("</ul></div>");
     }
 }
 
-fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
+fn resolve_cart_image_url(item: &CartItem, last_offers: &[ProductOffer]) -> Option<String> {
+    item.image_url
+        .as_deref()
+        .and_then(sanitize_https_url)
+        .or_else(|| {
+            last_offers
+                .iter()
+                .find(|offer| offer.product_id == item.product_id)
+                .and_then(|offer| offer.image_url.as_deref())
+                .and_then(sanitize_https_url)
+        })
+}
+
+fn render_cart_item_row(
+    html: &mut String,
+    item: &CartItem,
+    last_offers: &[ProductOffer],
+    ctx: &ViewContext,
+) {
     let toggle_action = if item.checked {
         "/cart/uncheck"
     } else {
         "/cart/check"
     };
-    let check_mark = if item.checked { "✓" } else { "" };
+    let checked_attr = if item.checked { "true" } else { "false" };
     let item_cls = if item.checked {
         "cart-item is-checked"
     } else {
@@ -1003,37 +1026,29 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
     } else {
         item.quantity.to_string()
     };
-    let store_html = if ctx.cart_store_filter.is_empty() {
-        format!(
-            "<div class=\"cart-item-store\">{}</div>",
-            escape_html(&item.store_name)
-        )
-    } else {
-        String::new()
-    };
-    let unit_price_html = if item.quantity > 1 || item.is_weight {
-        format!(
-            "<span class=\"cart-unit-price\">({})</span>",
-            escape_html(&format_price_label(item.price_kopecks, item.is_weight))
-        )
-    } else {
-        String::new()
-    };
+    let thumb_html = resolve_cart_image_url(item, last_offers).map_or_else(
+        || "<div class=\"cart-thumb cart-thumb-empty\" aria-hidden=\"true\"></div>".to_owned(),
+        |img_url| {
+            format!(
+                "<img class=\"cart-thumb\" src=\"{}\" alt=\"\" width=\"44\" height=\"44\" loading=\"lazy\" referrerpolicy=\"no-referrer\">",
+                escape_html(&img_url)
+            )
+        },
+    );
 
     let _res = write!(
         html,
-        "<li class=\"{item_cls}\">\
-        <form class=\"cart-check-form\" data-partial=\"workspace\" method=\"post\" action=\"{toggle_action}\">\
+        "<li class=\"{item_cls}\">{thumb_html}\
+        <div class=\"cart-item-main\">\
+        <div class=\"cart-item-top\">\
+        <form class=\"cart-toggle-form\" data-partial=\"workspace\" method=\"post\" action=\"{toggle_action}\">\
         <input type=\"hidden\" name=\"item\" value=\"{}\">",
         escape_html(&item.id)
     );
     render_hidden_return_filters(html, ctx);
     let _res = write!(
         html,
-        "<button class=\"check-btn\" type=\"submit\" aria-label=\"Отметить\">{check_mark}</button></form>\
-        <div class=\"cart-item-main\">\
-        <div class=\"cart-item-top\">\
-        <div class=\"cart-item-info\"><div class=\"cart-item-title\">{}</div>{store_html}</div>\
+        "<button class=\"cart-title-btn\" type=\"submit\" aria-pressed=\"{checked_attr}\">{}</button></form>\
         <form class=\"cart-del-form\" data-partial=\"workspace\" method=\"post\" action=\"/cart/remove\">\
         <input type=\"hidden\" name=\"item\" value=\"{}\">",
         escape_html(&item.product_name),
@@ -1045,7 +1060,7 @@ fn render_cart_item_row(html: &mut String, item: &CartItem, ctx: &ViewContext) {
         "<button class=\"cart-del\" type=\"submit\" aria-label=\"Удалить\">✕</button></form>\
         </div>\
         <div class=\"cart-item-bottom\">\
-        <div class=\"cart-item-price\"><strong>{}</strong>{unit_price_html}</div>\
+        <div class=\"cart-item-price\"><strong>{}</strong></div>\
         <div class=\"cart-stepper\">\
         <form data-partial=\"workspace\" method=\"post\" action=\"/cart/set-qty\">\
         <input type=\"hidden\" name=\"item\" value=\"{}\">\
@@ -1287,25 +1302,30 @@ input:focus,select:focus,textarea:focus{outline:2px solid #2563eb;outline-offset
 .cart-chip{padding:5px 10px;font-size:13px;min-height:30px}\
 .cat-group{border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;margin-bottom:8px;background:#fcfdff}\
 .cat-group-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;font-size:14px}\
-.cart-list{list-style:none;margin:0;padding:0}\
+.cart-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:3px}\
 .compact-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}\
-.cart-item{display:flex;gap:8px;align-items:flex-start;padding:7px 0;border-top:1px solid #f1f5f9}\
-.cart-item:first-child{border-top:0;padding-top:4px}\
-.cart-item:last-child{padding-bottom:2px}\
-.cart-item.is-checked{opacity:.55}\
-.cart-item.is-checked .cart-item-title{text-decoration:line-through}\
-.cart-check-form,.cart-del-form,.cart-stepper form{margin:0}\
-.check-btn{width:26px;height:26px;margin-top:1px;border-radius:6px;border:1px solid #94a3b8;background:#fff;cursor:pointer;font-weight:700;color:#059669;padding:0;font-size:14px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}\
+.cart-item{display:flex;gap:10px;align-items:center;padding:7px 6px;border-top:1px solid #f1f5f9;border-left:3px solid transparent;border-radius:8px;transition:background-color .15s,border-color .15s}\
+.cart-item:first-child{border-top-color:transparent}\
+.cart-item.is-checked{background:#ecfdf5;border-top-color:transparent;border-left-color:#10b981}\
+.cart-item.is-checked .cart-title-btn{text-decoration:line-through;color:#047857}\
+.cart-item.is-checked .cart-item-price{color:#059669}\
+.cart-item.is-checked .cart-thumb{border-color:#6ee7b7;opacity:.85}\
+.cart-item.is-checked .cart-stepper{border-color:#a7f3d0;background:#f0fdf4}\
+.cart-item.is-checked .step-btn{background:#ecfdf5;color:#065f46}\
+.cart-item.is-checked .cart-qty{color:#065f46;border-color:#a7f3d0}\
+.cart-thumb{display:block;width:44px;height:44px;object-fit:contain;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:2px;flex-shrink:0}\
+.cart-thumb-empty{background:#f8fafc}\
+.cart-toggle-form,.cart-del-form,.cart-stepper form{margin:0}\
+.cart-toggle-form{flex:1;min-width:0}\
 .cart-item-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}\
 .cart-item-top{display:flex;align-items:flex-start;justify-content:space-between;gap:6px}\
-.cart-item-info{min-width:0;flex:1}\
-.cart-item-title{font-weight:600;font-size:14px;line-height:1.3;overflow-wrap:anywhere}\
-.cart-item-store{font-size:12px;color:#64748b;line-height:1.25;margin-top:1px}\
+.cart-title-btn{display:block;width:100%;border:0;background:transparent;padding:0;text-align:left;font:inherit;font-weight:600;font-size:14px;line-height:1.3;color:#0f172a;cursor:pointer;overflow-wrap:anywhere;touch-action:manipulation}\
+.cart-title-btn:hover{color:#1d4ed8}\
+.cart-item.is-checked .cart-title-btn:hover{color:#065f46}\
 .cart-del{width:26px;height:26px;border:0;border-radius:6px;background:transparent;color:#94a3b8;cursor:pointer;font-size:14px;padding:0;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}\
 .cart-del:hover{background:#fef2f2;color:#b91c1c}\
 .cart-item-bottom{display:flex;align-items:center;justify-content:space-between;gap:8px}\
 .cart-item-price{font-size:14px;color:#0f172a;white-space:nowrap}\
-.cart-unit-price{font-size:12px;color:#64748b;margin-left:4px}\
 .cart-stepper{display:inline-flex;align-items:center;border:1px solid #cbd5e1;border-radius:8px;background:#fff;overflow:hidden;flex-shrink:0}\
 .step-btn{width:28px;height:28px;border:0;background:#f8fafc;color:#0f172a;font:inherit;font-size:15px;font-weight:700;cursor:pointer;padding:0;display:inline-flex;align-items:center;justify-content:center;touch-action:manipulation}\
 .step-btn:hover{background:#e2e8f0}\
@@ -1379,9 +1399,9 @@ input[type=text],input[type=number],select,textarea{font-size:16px;padding:10px 
 .stores-table .st-addr{grid-area:addr;font-size:13px;overflow-wrap:anywhere}\
 .stores-table .st-dist{grid-area:dist;text-align:right;font-weight:600;color:#334155}\
 .stores-table .st-dist::after{content:\" км\"}\
-.cat-group{padding:8px 10px;margin-bottom:8px}\
+.cat-group{padding:8px 8px;margin-bottom:8px}\
 .cart-chip{min-height:32px;padding:5px 10px;font-size:13px}\
-.check-btn{width:28px;height:28px}\
+.cart-thumb{width:44px;height:44px}\
 .cart-del{width:28px;height:28px}\
 .step-btn{width:30px;height:30px}\
 .cart-qty{line-height:30px;min-width:28px;font-size:14px}\

@@ -231,6 +231,13 @@ fn cart_reversibility_and_share_hash_roundtrip() -> Result<()> {
     let decoded = decode_cart(&url_wrapped)?;
     assert_eq!(decoded.items.len(), 2);
     assert_eq!(
+        decoded
+            .items
+            .first()
+            .and_then(|item| item.image_url.as_deref()),
+        Some("https://cdn.api.lenta.com/resample/webp/500x500/photo/728652.webp")
+    );
+    assert_eq!(
         decoded.location.as_ref().map(|loc| loc.radius_km),
         Some(2.0)
     );
@@ -554,5 +561,85 @@ fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> 
     let filtered_cart = extract_section(&html_filtered, "<div id=\"cart\"", "<div id=\"share\"");
     assert!(filtered_cart.contains("Молоко Лента 2,5%"));
     assert!(!filtered_cart.contains("Лук репчатый, весовой"));
+    Ok(())
+}
+
+#[test]
+fn web_render_cart_item_uses_thumbnail_title_toggle_and_compact_price() -> Result<()> {
+    let pin = sample_test_pin()?;
+    let camera = MapCamera::for_pin(&pin);
+    let offers = sample_web_offers();
+    let mut state = AppState {
+        location: Some(pin),
+        stores: sample_stores(),
+        ..AppState::default()
+    };
+    let mut ids = Vec::new();
+    for offer in &offers {
+        ids.push(state.cart.add_offer(offer, 2, None)?);
+    }
+    let milk_id = ids
+        .first()
+        .cloned()
+        .ok_or_else(|| ZemealError::InvalidInput("missing milk cart item".to_owned()))?;
+    let onion_id = ids
+        .get(1)
+        .cloned()
+        .ok_or_else(|| ZemealError::InvalidInput("missing onion cart item".to_owned()))?;
+    if let Some(first) = state.cart.items.first_mut() {
+        first.image_url = None;
+    }
+    state.last_offers = offers;
+
+    let ctx = ViewContext {
+        camera,
+        notice: None,
+        error: None,
+        reports: Vec::new(),
+        store_filter: String::new(),
+        category_filter: String::new(),
+        offer_store_filter: String::new(),
+        offer_category_filter: String::new(),
+        cart_store_filter: String::new(),
+        selected_sort: "price".to_owned(),
+        brand_filter: String::new(),
+        catalog_only: false,
+        inspected_hash: None,
+        inspected_cart: None,
+        origin_url: "http://127.0.0.1:8080".to_owned(),
+    };
+
+    let html_unchecked = render_page(&state, &ctx);
+    let cart_unchecked = extract_section(&html_unchecked, "<div id=\"cart\"", "<div id=\"share\"");
+    assert!(cart_unchecked.contains("class=\"cart-thumb\""));
+    assert!(cart_unchecked.contains("https://cdn.api.lenta.com/sample-milk.webp"));
+    assert!(cart_unchecked.contains("cart-thumb-empty"));
+    assert!(!cart_unchecked.contains("javascript:alert(1)"));
+    assert!(!cart_unchecked.contains("class=\"check-btn\""));
+    assert!(!cart_unchecked.contains("class=\"cart-item-store\""));
+    assert!(!cart_unchecked.contains("class=\"cart-unit-price\""));
+    assert!(cart_unchecked.contains("<strong>167.98 RUB</strong>"));
+    assert!(!cart_unchecked.contains("83.99 RUB"));
+    assert!(cart_unchecked.contains("class=\"cart-title-btn\""));
+    assert!(cart_unchecked.contains("action=\"/cart/check\""));
+    assert!(cart_unchecked.contains("aria-pressed=\"false\""));
+
+    state.cart.set_checked(&milk_id, true)?;
+    let html_checked = render_page(&state, &ctx);
+    let cart_checked = extract_section(&html_checked, "<div id=\"cart\"", "<div id=\"share\"");
+    assert!(cart_checked.contains("class=\"cart-item is-checked\""));
+    assert!(cart_checked.contains("action=\"/cart/uncheck\""));
+    assert!(cart_checked.contains("aria-pressed=\"true\""));
+
+    state.cart.set_checked(&onion_id, false)?;
+    let encoded = encode_cart(&state.cart, state.location.as_ref())?;
+    let decoded = decode_cart(&encoded)?;
+    assert_eq!(
+        decoded
+            .items
+            .get(1)
+            .and_then(|item| item.image_url.as_deref()),
+        None
+    );
     Ok(())
 }

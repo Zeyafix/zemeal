@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::cart::{Cart, CartItem};
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, validate_radius_km};
-use crate::model::{ProductCategory, sanitize_text};
+use crate::model::{ProductCategory, sanitize_https_url, sanitize_text};
 
 const SHARE_VERSION: u8 = 1;
 const SHARE_PREFIX: &str = "zm1";
@@ -51,6 +51,8 @@ struct WireCartItem {
     cat: Option<ProductCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     w: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    img: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,6 +102,7 @@ pub fn encode_cart(cart: &Cart, location: Option<&LocationPin>) -> Result<String
             n: item.note.as_deref().map(sanitize_text),
             cat: Some(item.effective_category()),
             w: item.is_weight.then_some(true),
+            img: item.image_url.as_deref().and_then(sanitize_https_url),
         })
         .collect();
 
@@ -257,6 +260,7 @@ fn decode_wire_items(wire_items: Vec<WireCartItem>) -> Result<Vec<CartItem>> {
                 .filter(|v| !v.is_empty()),
             category: item.cat,
             is_weight: item.w.unwrap_or(false),
+            image_url: item.img.as_deref().and_then(sanitize_https_url),
         });
     }
     Ok(items)
