@@ -16,8 +16,9 @@ use zemeal::providers::{
     OfferSort, compare_offers_by_store, finalize_offers, lenta_mcp, local_feed,
 };
 use zemeal::share::{decode_cart, encode_cart};
+use zemeal::state::AppState;
 use zemeal::web::map::{MAP_HEIGHT, MAP_WIDTH, MapCamera, build_viewport, click_to_coordinates};
-use zemeal::web::render::escape_html;
+use zemeal::web::render::{ViewContext, escape_html, render_page};
 
 fn sample_test_pin() -> Result<LocationPin> {
     let coords = Coordinates::new(59.847_993_4, 30.261_357_2)?;
@@ -112,6 +113,7 @@ fn multi_store_aggregation_and_cheapest_comparison() {
                 barcode: None,
                 price_rub: 89.99,
                 regular_price_rub: Some(104.99),
+                image_url: None,
             },
             LocalFeedOffer {
                 store_id: None,
@@ -122,6 +124,7 @@ fn multi_store_aggregation_and_cheapest_comparison() {
                 barcode: None,
                 price_rub: 79.90,
                 regular_price_rub: Some(99.90),
+                image_url: None,
             },
         ],
     };
@@ -180,6 +183,9 @@ fn cart_reversibility_and_share_hash_roundtrip() -> Result<()> {
         discount_percent: Some(24),
         stock: Some(19.0),
         url: None,
+        image_url: Some(
+            "https://cdn.api.lenta.com/resample/webp/500x500/photo/728652.webp".to_owned(),
+        ),
         source: "lenta-mcp:locc".to_owned(),
     };
     let offer_magnit = ProductOffer {
@@ -197,6 +203,7 @@ fn cart_reversibility_and_share_hash_roundtrip() -> Result<()> {
         discount_percent: None,
         stock: None,
         url: None,
+        image_url: None,
         source: "feed:spb-local".to_owned(),
     };
 
@@ -261,6 +268,7 @@ fn share_hash_rejects_tampering_and_zip_bombs() -> Result<()> {
         discount_percent: None,
         stock: None,
         url: None,
+        image_url: None,
         source: "lenta-mcp:locc".to_owned(),
     };
     let _id = cart.add_offer(&offer, 1, None)?;
@@ -323,5 +331,100 @@ fn web_map_center_click_preserves_coordinates_and_html_escapes_scripts() -> Resu
         ),
         "Санкт-Петербург, проспект Ветеранов, 55"
     );
+    Ok(())
+}
+
+#[test]
+fn web_render_supports_store_filter_and_safe_product_thumbnails() -> Result<()> {
+    let pin = sample_test_pin()?;
+    let camera = MapCamera::for_pin(&pin);
+    let mut state = AppState {
+        location: Some(pin),
+        stores: sample_stores(),
+        last_query: Some("молоко".to_owned()),
+        ..AppState::default()
+    };
+    state.last_offers = vec![
+        ProductOffer {
+            offer_id: "o1".to_owned(),
+            store_id: "lenta:2337".to_owned(),
+            store_name: "Вингараж (ТК2337)".to_owned(),
+            store_address: "бульвар Новаторов, 45".to_owned(),
+            store_distance_km: 0.32,
+            product_id: "lenta-sku:1".to_owned(),
+            name: "Молоко Лента 2,5%".to_owned(),
+            unit: None,
+            barcode: None,
+            price_kopecks: 8399,
+            regular_price_kopecks: None,
+            discount_percent: None,
+            stock: None,
+            url: None,
+            image_url: Some("https://cdn.api.lenta.com/sample-milk.webp".to_owned()),
+            source: "lenta-mcp:locc".to_owned(),
+        },
+        ProductOffer {
+            offer_id: "o2".to_owned(),
+            store_id: "osm:node:1002".to_owned(),
+            store_name: "Магнит".to_owned(),
+            store_address: "бульвар Новаторов, 38".to_owned(),
+            store_distance_km: 0.291,
+            product_id: "magnit:1".to_owned(),
+            name: "Молоко Магнит 3,2%".to_owned(),
+            unit: None,
+            barcode: None,
+            price_kopecks: 7990,
+            regular_price_kopecks: None,
+            discount_percent: None,
+            stock: None,
+            url: None,
+            image_url: Some("javascript:alert(1)".to_owned()),
+            source: "feed:local".to_owned(),
+        },
+    ];
+
+    let all_ctx = ViewContext {
+        camera,
+        notice: None,
+        error: None,
+        reports: Vec::new(),
+        store_filter: String::new(),
+        offer_store_filter: String::new(),
+        selected_sort: "price".to_owned(),
+        brand_filter: String::new(),
+        catalog_only: false,
+        inspected_hash: None,
+        inspected_cart: None,
+        origin_url: "http://127.0.0.1:8080".to_owned(),
+    };
+    let html_all = render_page(&state, &all_ctx);
+    assert!(html_all.contains("<select class=\"w-store\" name=\"store\""));
+    assert!(html_all.contains("/?offer_store=lenta%3A2337"));
+    assert!(html_all.contains("https://cdn.api.lenta.com/sample-milk.webp"));
+    assert!(!html_all.contains("javascript:alert(1)"));
+    assert!(html_all.contains("prod-thumb-empty"));
+    assert!(html_all.contains("Молоко Лента 2,5%"));
+    assert!(html_all.contains("Молоко Магнит 3,2%"));
+
+    let all_table_slice = html_all
+        .find("<table class=\"data-table\">")
+        .and_then(|idx| html_all.get(idx..))
+        .unwrap_or("");
+    let img_pos = all_table_slice.find("https://cdn.api.lenta.com/sample-milk.webp");
+    let price_pos = all_table_slice.find("83.99 RUB");
+    assert!(img_pos.is_some() && price_pos.is_some() && img_pos < price_pos);
+
+    let filtered_ctx = ViewContext {
+        offer_store_filter: "lenta:2337".to_owned(),
+        ..all_ctx
+    };
+    let html_filtered = render_page(&state, &filtered_ctx);
+    assert!(html_filtered.contains("Молоко Лента 2,5%"));
+    assert!(html_filtered.contains("value=\"lenta:2337\""));
+    let table_start = html_filtered.find("<table class=\"data-table\">");
+    let table_slice = table_start
+        .and_then(|idx| html_filtered.get(idx..))
+        .unwrap_or("");
+    assert!(!table_slice.contains("Молоко Магнит 3,2%"));
     Ok(())
 }

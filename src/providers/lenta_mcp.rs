@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{
-    CatalogCapability, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_text,
+    CatalogCapability, ProductOffer, Store, StoreSource, f64_rubles_to_kopecks, sanitize_https_url,
+    sanitize_text,
 };
 use crate::providers::nominatim;
 
@@ -92,6 +93,7 @@ struct LentaProductItem {
     stock: Option<f64>,
     package: Option<String>,
     url: Option<String>,
+    image: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,6 +345,7 @@ fn map_products(store: &Store, channel: &str, items: Vec<LentaProductItem>) -> V
             discount_percent: item.discount_percent,
             stock: item.stock,
             url: item.url,
+            image_url: item.image.as_deref().and_then(sanitize_https_url),
             source: format!("lenta-mcp:{channel}"),
         });
     }

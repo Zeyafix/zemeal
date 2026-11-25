@@ -28,7 +28,7 @@ use crate::web::render::{ViewContext, render_page};
 const MAX_POST_BODY_BYTES: u64 = 131_072;
 const DEFAULT_SPB_LAT: f64 = 59.847_993_4;
 const DEFAULT_SPB_LON: f64 = 30.261_357_2;
-const CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://tile.openstreetmap.org data:; style-src 'unsafe-inline'; script-src 'none'; form-action 'self'; frame-ancestors 'self'";
+const CSP_HEADER: &str = "default-src 'self'; img-src 'self' https: data:; style-src 'unsafe-inline'; script-src 'none'; form-action 'self'; frame-ancestors 'self'";
 
 #[derive(Debug, Default)]
 struct UiSession {
@@ -37,6 +37,8 @@ struct UiSession {
     error: Option<String>,
     reports: Vec<ProviderReport>,
     inspected_hash: Option<String>,
+    selected_search_store: String,
+    selected_sort: String,
 }
 
 impl UiSession {
@@ -128,8 +130,8 @@ fn handle_request(
             }
         };
         let form = parse_form_pairs(&body);
-        dispatch_post(path, &form, state_path, session);
-        respond_redirect(request, "/");
+        let redirect_to = dispatch_post(path, &form, state_path, session);
+        respond_redirect(request, &redirect_to);
         return;
     }
 
@@ -168,12 +170,25 @@ fn serve_index(
         _ => None,
     };
 
+    let store_filter = query
+        .get("store")
+        .cloned()
+        .unwrap_or_else(|| session.selected_search_store.clone());
+    let offer_store_filter = query.get("offer_store").cloned().unwrap_or_default();
+    let selected_sort = if session.selected_sort.is_empty() {
+        "price".to_owned()
+    } else {
+        session.selected_sort.clone()
+    };
+
     let ctx = ViewContext {
         camera,
         notice: session.notice.take(),
         error: session.error.take().or(inspect_err),
         reports: std::mem::take(&mut session.reports),
-        store_filter: query.get("store").cloned().unwrap_or_default(),
+        store_filter,
+        offer_store_filter,
+        selected_sort,
         brand_filter: query.get("brand").cloned().unwrap_or_default(),
         catalog_only: query.get("catalog_only").is_some_and(|v| v == "1"),
         inspected_hash: inspected_raw,
@@ -222,7 +237,7 @@ fn dispatch_post(
     form: &HashMap<String, String>,
     state_path: &Path,
     session: &mut UiSession,
-) {
+) -> String {
     let outcome = match path {
         "/location/set" => post_location_set(form, state_path, session),
         "/location/coords" => post_location_coords(form, state_path, session),
@@ -233,7 +248,7 @@ fn dispatch_post(
         "/map/zoom" => post_map_zoom(form, state_path, session),
         "/map/center" => post_map_center(state_path, session),
         "/stores/refresh" => post_stores_refresh(state_path, session),
-        "/stores/clear" => post_stores_clear(state_path),
+        "/stores/clear" => post_stores_clear(state_path, session),
         "/products/search" => post_products_search(form, state_path, session),
         "/cart/add" => post_cart_add(form, state_path),
         "/cart/add-custom" => post_cart_add_custom(form, state_path),
@@ -259,6 +274,24 @@ fn dispatch_post(
             session.error = Some(err.to_string());
         }
     }
+
+    build_safe_redirect(form)
+}
+
+fn build_safe_redirect(form: &HashMap<String, String>) -> String {
+    let Some(raw) = form.get("return_offer_store") else {
+        return "/".to_owned();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == ':' || ch == '-' || ch == '_')
+    {
+        return "/".to_owned();
+    }
+    let encoded: String = form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+    format!("/?offer_store={encoded}")
 }
 
 fn post_location_set(
@@ -427,6 +460,7 @@ fn post_location_clear(state_path: &Path, session: &mut UiSession) -> Result<Str
     state.last_query = None;
     state.save(state_path)?;
     session.camera = Some(default_camera_for_state(&state));
+    session.selected_search_store.clear();
     Ok("Метка и кеш магазинов сброшены".to_owned())
 }
 
@@ -481,12 +515,13 @@ fn post_stores_refresh(state_path: &Path, session: &mut UiSession) -> Result<Str
     Ok(format!("Список магазинов обновлён: {count}"))
 }
 
-fn post_stores_clear(state_path: &Path) -> Result<String> {
+fn post_stores_clear(state_path: &Path, session: &mut UiSession) -> Result<String> {
     let mut state = AppState::load(state_path)?;
     let count = state.stores.len();
     state.stores.clear();
     state.last_offers.clear();
     state.save(state_path)?;
+    session.selected_search_store.clear();
     Ok(format!("Очищено магазинов: {count}"))
 }
 
@@ -501,9 +536,10 @@ fn post_products_search(
             "поисковый запрос не должен быть пустым".to_owned(),
         ));
     }
-    let sort = match form.get("sort").map(String::as_str) {
-        Some("distance") => OfferSort::Distance,
-        Some("store") => OfferSort::Store,
+    let sort_raw = form.get("sort").map_or("price", String::as_str);
+    let sort = match sort_raw {
+        "distance" => OfferSort::Distance,
+        "store" => OfferSort::Store,
         _ => OfferSort::Price,
     };
     let store_filter = form
@@ -521,9 +557,14 @@ fn post_products_search(
         state.stores = stores;
     }
 
+    let valid_store_filter =
+        store_filter.filter(|target| state.stores.iter().any(|store| store.id == *target));
+    session.selected_search_store = valid_store_filter.clone().unwrap_or_default();
+    sort_raw.clone_into(&mut session.selected_sort);
+
     let query = OfferQuery {
         text: &query_text,
-        store_filter: store_filter.as_deref(),
+        store_filter: valid_store_filter.as_deref(),
         sort,
     };
     let (offers, reports) = aggregate_offers(

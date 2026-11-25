@@ -77,6 +77,8 @@ pub struct ProductOffer {
     pub discount_percent: Option<u32>,
     pub stock: Option<f64>,
     pub url: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
     pub source: String,
 }
 
@@ -121,6 +123,8 @@ pub struct LocalFeedOffer {
     pub barcode: Option<String>,
     pub price_rub: f64,
     pub regular_price_rub: Option<f64>,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -224,4 +228,17 @@ pub fn sanitize_text(input: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+#[must_use]
+pub fn sanitize_https_url(input: &str) -> Option<String> {
+    let cleaned = sanitize_text(input);
+    if cleaned.starts_with("https://")
+        && cleaned.len() > "https://".len()
+        && !cleaned.chars().any(char::is_whitespace)
+    {
+        Some(cleaned)
+    } else {
+        None
+    }
 }

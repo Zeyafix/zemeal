@@ -7,7 +7,7 @@ use crate::error::{Result, ZemealError};
 use crate::geo::{Coordinates, LocationPin, haversine_distance_km, round_distance_km};
 use crate::model::{
     CatalogCapability, LocalFeed, LocalFeedOffer, LocalFeedStore, ManualPrice, ProductOffer, Store,
-    StoreSource, f64_rubles_to_kopecks, sanitize_text,
+    StoreSource, f64_rubles_to_kopecks, sanitize_https_url, sanitize_text,
 };
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +172,7 @@ pub fn search_feeds_and_manual(
                 discount_percent,
                 stock: None,
                 url: None,
+                image_url: raw_offer.image_url.as_deref().and_then(sanitize_https_url),
                 source: format!("feed:{}", feed.id),
             });
         }
@@ -199,6 +200,7 @@ pub fn search_feeds_and_manual(
             discount_percent: None,
             stock: None,
             url: None,
+            image_url: None,
             source: "manual-price".to_owned(),
         });
     }
