@@ -5,8 +5,8 @@ use crate::error::Result;
 use crate::geo::{Coordinates, LocationPin};
 use crate::model::{CatalogCapability, Store};
 
-pub const MAP_WIDTH: u32 = 520;
-pub const MAP_HEIGHT: u32 = 360;
+pub const MAP_WIDTH: u32 = 1920;
+pub const MAP_HEIGHT: u32 = 420;
 const TILE_SIZE: f64 = 256.0;
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.685_578_49;
 const MAX_MERCATOR_LAT: f64 = 85.051_128_78;
@@ -250,19 +250,6 @@ pub fn render_overlay_svg(
         );
     }
 
-    let badge_text = pin.map_or_else(
-        || format!("Zoom {} · Кликните по карте", camera.zoom),
-        |active_pin| {
-            format!(
-                "Zoom {} · Радиус {:.2} км",
-                camera.zoom, active_pin.radius_km
-            )
-        },
-    );
-    let _res = write!(
-        svg,
-        "<rect x=\"10\" y=\"10\" width=\"176\" height=\"24\" rx=\"12\" fill=\"rgba(15,23,42,0.82)\"/>\
-        <text x=\"98\" y=\"26\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" font-size=\"12\" font-weight=\"600\" fill=\"#ffffff\">{badge_text}</text></svg>"
-    );
+    svg.push_str("</svg>");
     svg
 }
